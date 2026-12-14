@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 import flet as ft
+from nano_offline.components.filter_bar import toolbar_row as build_toolbar
+from nano_offline.components.metric_row import metric_row
 
 from nano_offline.core import branding
 from nano_offline.core.toast import toast
@@ -338,7 +340,7 @@ class ItemsCenter:
         # Late-bound: `grid` is created a few lines below; the lambda only
         # runs once the user focuses search, by which point it exists.
         search = ExpandingSearchField(label="بحث في المواد", hint_text="اسم المادة أو الخدمة", prefix_icon=ft.Icons.SEARCH, on_focus=lambda e: grid.disarm(), collapsed_width=180, expanded_width=340)
-        summary_row = ft.ResponsiveRow(spacing=8, run_spacing=8)
+        summary_row = metric_row([], page=page)
         filter_state = {"mode": "all"}
         # Render only a page of rows at a time instead of building a widget
         # for every matching item -- with a few thousand items, building
@@ -589,7 +591,7 @@ class ItemsCenter:
                 bulk_bar.visible = False
                 bulk_bar.content = None
             else:
-                bulk_bar.content = ft.Row(
+                bulk_bar.content = build_toolbar(page,
                     [
                         ft.Icon(ft.Icons.CHECK_BOX, size=16, color=Colors.PRIMARY),
                         ft.Text(f"تم تحديد {len(rows)}", size=12, weight=ft.FontWeight.W_600, color=Colors.PRIMARY_DARK),
@@ -4296,7 +4298,7 @@ class ItemsCenter:
                 kpi_card("قيمة المخزون", money(globals_["inventory_value"]), ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, Colors.SUCCESS),
                 kpi_card("مخزون منخفض", str(int(globals_["low_count"])), ft.Icons.WARNING_AMBER_ROUNDED, Colors.DANGER, on_tap=lambda _: set_filter("low")),
                 kpi_card("الخدمات", str(int(globals_["service_count"])), ft.Icons.HANDYMAN_OUTLINED, Colors.PURPLE, on_tap=lambda _: set_filter("service")),
-            ])
+            ], page=page)
             # Desktop spreadsheet grid, driven by search/filters/sort.
             export_state["rows"] = []
             export_state["query"] = (query, mode, order_by, descending, ids)
@@ -4445,10 +4447,12 @@ class ItemsCenter:
         # scrollable) filter chips inside a bounded expand container + sort +
         # actions. Safe layout rules: no wrap=True with an expand child, and
         # no scrollable row left unbounded next to an expand sibling.
-        toolbar_row = ft.Row(
+        from nano_offline.core.platform_capabilities import compact_layout
+        filter_controls = filters.controls if compact_layout(page) else [ft.Container(filters, expand=True)]
+        toolbar_row = build_toolbar(page,
             [
                 ft.Container(search, width=280),
-                ft.Container(filters, expand=True),
+                *filter_controls,
                 sort_dd,
                 columns_button,
                 export_button,

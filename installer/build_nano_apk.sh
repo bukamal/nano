@@ -99,7 +99,7 @@ MAX_ATTEMPTS=3
 attempt=1
 while true; do
   set +e
-  uv run flet build apk --product "Nano | نانو" --org com.nano --build-number "$BUILD_NUMBER" --build-version "$BUILD_VERSION"
+  uv run flet build apk --product "cashir كاشير" --org com.nano --build-number "$BUILD_NUMBER" --build-version "$BUILD_VERSION"
   status=$?
   set -e
 
@@ -150,5 +150,5 @@ if [ -z "$APK_PATH" ]; then
   exit 1
 fi
 mkdir -p dist
-cp "$APK_PATH" dist/nano-release.apk
-printf 'Nano installer: %s\n' "$(pwd)/dist/nano-release.apk"
+cp "$APK_PATH" "dist/cashir كاشير.apk"
+printf 'Cashir installer: %s\n' "$(pwd)/dist/cashir كاشير.apk"

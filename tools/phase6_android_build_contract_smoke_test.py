@@ -28,7 +28,7 @@ else:
     # The APK must actually be uploaded as an artifact, and a missing file must
     # fail the job loudly rather than reporting a hollow success (that hollow
     # success already shipped a build with no downloadable APK once).
-    assert "nano-release-apk" in workflow
+    assert 'path: "cashir كاشير.apk"' in workflow
     assert "if-no-files-found: error" in workflow
     assert "*.apk" in workflow
     # The workflow must DERIVE the version/build from version.py (via

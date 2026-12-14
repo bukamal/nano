@@ -34,9 +34,9 @@ case "$APP" in
   full|"")
     MODULE_FILE="src/main.py"
     ORG="com.nano"
-    PRODUCT="Nano"
+    PRODUCT="cashir كاشير"
     APPLICATION_ID="com.nano.app"
-    APK_NAME="nano-release.apk"
+    APK_NAME="cashir كاشير.apk"
     ;;
   *)
     echo "Unknown app: $APP  (use: accounting|inventory|pos|full)" >&2
@@ -238,4 +238,3 @@ verify_pkg() {
   fi
 }
 verify_pkg "dist/${APK_NAME}"
-

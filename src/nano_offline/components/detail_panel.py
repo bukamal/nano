@@ -13,6 +13,7 @@ from __future__ import annotations
 import flet as ft
 
 from nano_offline.core import detail_view_settings as dv
+from nano_offline.core.platform_capabilities import compact_layout
 from nano_offline.core.theme import Colors, Radius
 
 
@@ -21,7 +22,9 @@ class DetailPanel:
         self.page = page
         self.settings = settings
         _mode = dv.mode(settings)
-        self.enabled = _mode in ("panel", "tabs")
+        # On phones the caller opens the same tabbed content in a bounded
+        # bottom sheet instead of reserving desktop split-panel width.
+        self.enabled = _mode in ("panel", "tabs") and not compact_layout(page)
         # The tabbed panel is always a docked, resizable split.
         self.layout = "split" if _mode == "tabs" else dv.layout(settings)
         self.placement = dv.placement(settings)

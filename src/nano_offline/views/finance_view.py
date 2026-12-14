@@ -18,7 +18,7 @@ from nano_offline.components import sheets
 from nano_offline.components.amount_chip import amount_chip
 from nano_offline.components.detail_panel import DetailPanel
 from nano_offline.components.tab_strip import make_tab_item, tab_bar
-from nano_offline.components.filter_bar import filter_bar, period_dates, preset_select
+from nano_offline.components.filter_bar import filter_bar, period_dates, preset_select, toolbar_row
 from nano_offline.components.detail_sheet import (
     detail_kv,
     detail_section,
@@ -346,10 +346,11 @@ class FinanceCenter:
                      ft.Icons.CALENDAR_MONTH_OUTLINED, Colors.PURPLE),
             kpi_card("مصروفات تستحق المراجعة", str(len(anomalies["anomalies"])),
                      ft.Icons.TRENDING_UP, Colors.ORANGE),
-        ], spacing=8)
+        ], spacing=8, page=self.page)
         summary_toggle = self._summary_toggle(summary)
 
         collection_grid = DataGrid(
+            layout_page=self.page,
             columns=COLLECTION_GRID_COLUMNS,
             rows=collections["invoices"],
             viewport_height=250,
@@ -380,6 +381,7 @@ class FinanceCenter:
             ),
         )
         commitment_grid = DataGrid(
+            layout_page=self.page,
             columns=COMMITMENT_GRID_COLUMNS,
             rows=commitments["rows"],
             viewport_height=250,
@@ -407,6 +409,7 @@ class FinanceCenter:
             row_bg=lambda row: Colors.DANGER_BG if int(row.get("days_until_due") or 0) < 0 else None,
         )
         anomaly_grid = DataGrid(
+            layout_page=self.page,
             columns=ANOMALY_GRID_COLUMNS,
             rows=anomalies["anomalies"],
             viewport_height=210,
@@ -574,7 +577,7 @@ class FinanceCenter:
             ft.Column(
                 [
                     self._section_nav("overview"),
-                    ft.Row(
+                    toolbar_row(self.page,
                         [ft.Text(f"ملخص حتى {today}", color=Colors.TEXT_SECONDARY),
                          ft.Container(expand=True),
                          summary_toggle,
@@ -604,7 +607,7 @@ class FinanceCenter:
         )
 
         def _grid_title(label: str, tools) -> ft.Control:
-            return ft.Row(
+            return toolbar_row(self.page,
                 [ft.Text(label, size=15, weight=ft.FontWeight.BOLD), ft.Container(expand=True), *tools],
                 spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
@@ -653,7 +656,7 @@ class FinanceCenter:
         )
         date_from = DateChip(label="من تاريخ")
         date_to = DateChip(label="إلى تاريخ")
-        summary = ft.ResponsiveRow(spacing=8, run_spacing=8)
+        summary = metric_row([], page=self.page)
         summary_toggle = self._summary_toggle(summary)
         filter_state = {"type": "all"}
         # Same client-visible paging as parties/items/invoices (see
@@ -810,7 +813,7 @@ class FinanceCenter:
                 bulk_bar.visible = False
                 bulk_bar.content = None
             else:
-                bulk_bar.content = ft.Row(
+                bulk_bar.content = toolbar_row(self.page,
                     [
                         ft.Icon(ft.Icons.CHECK_BOX, size=16, color=Colors.PRIMARY),
                         ft.Text(f"تم تحديد {len(rows_out)}", size=12, weight=ft.FontWeight.W_600, color=Colors.PRIMARY_DARK),
@@ -964,7 +967,7 @@ class FinanceCenter:
                 kpi_card("إجمالي القبض", _fmt(_vsum(lambda x: x.get("amount") if x.get("voucher_type") == "receipt" else 0)), ft.Icons.ADD_CARD, Colors.SUCCESS, on_tap=lambda _: set_filter("receipt")),
                 kpi_card("إجمالي الدفع", _fmt(_vsum(lambda x: x.get("amount") if x.get("voucher_type") == "payment" else 0)), ft.Icons.PAYMENTS_OUTLINED, Colors.DANGER, on_tap=lambda _: set_filter("payment")),
                 kpi_card("غير موزع في النتائج", _fmt(_vsum(lambda x: x.get("unallocated_amount"))), ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, Colors.PRIMARY),
-            ])
+            ], page=self.page)
             if grid_sort["key"]:
                 sort_key = grid_sort["key"]
                 reverse = grid_sort["dir"] == "desc"
@@ -1492,7 +1495,7 @@ class FinanceCenter:
         )
         date_from = DateChip(label="من تاريخ")
         date_to = DateChip(label="إلى تاريخ")
-        summary = ft.ResponsiveRow(spacing=8, run_spacing=8)
+        summary = metric_row([], page=self.page)
         summary_toggle = self._summary_toggle(summary)
         # Same client-visible paging as parties/items/invoices/vouchers —
         # see parties_view.py.
@@ -1589,7 +1592,7 @@ class FinanceCenter:
                 bulk_bar.visible = False
                 bulk_bar.content = None
             else:
-                bulk_bar.content = ft.Row(
+                bulk_bar.content = toolbar_row(self.page,
                     [
                         ft.Icon(ft.Icons.CHECK_BOX, size=16, color=Colors.PRIMARY),
                         ft.Text(f"تم تحديد {len(rows_out)}", size=12, weight=ft.FontWeight.W_600, color=Colors.PRIMARY_DARK),
@@ -1750,7 +1753,7 @@ class FinanceCenter:
                 kpi_card("إجمالي المصروفات في النتائج", self._disp(total), ft.Icons.PAYMENTS_OUTLINED, Colors.DANGER_DARK),
                 kpi_card("عدد المصروفات", str(len(filtered)), ft.Icons.RECEIPT_OUTLINED, Colors.PRIMARY),
                 kpi_card("التصنيفات", str(len(categories)), ft.Icons.CATEGORY_OUTLINED, Colors.PURPLE),
-            ])
+            ], page=self.page)
             export_state["rows"] = filtered
             grid.set_hidden_keys(columns_visibility.hidden_keys)
             if not filtered:
@@ -2231,7 +2234,7 @@ class FinanceCenter:
                     kpi_card("إجمالي المدين", self._disp(data.get("debit_total_display")), ft.Icons.ARROW_DOWNWARD, Colors.PRIMARY),
                     kpi_card("إجمالي الدائن", self._disp(data.get("credit_total_display")), ft.Icons.ARROW_UPWARD, Colors.PURPLE),
                     kpi_card("فواتير مفتوحة", str(len(data["open_invoices"])), ft.Icons.RECEIPT_LONG_OUTLINED, Colors.ORANGE),
-                ])
+                ], page=self.page)
                 result.controls.append(statement_summary)
                 statement_rows[:] = list(data["rows"])
                 export_rows[:] = list(statement_rows)
@@ -2355,6 +2358,7 @@ class FinanceCenter:
                 self._open_payment_source(source_id)
 
         trial_grid = DataGrid(
+            layout_page=self.page,
             columns=TRIAL_BALANCE_GRID_COLUMNS,
             rows=[],
             viewport_height=250,
@@ -2371,6 +2375,7 @@ class FinanceCenter:
             formatter=lambda col, value, row: self._row_display(row, value) if col.kind == "money" else str(value or ""),
         )
         ledger_grid = DataGrid(
+            layout_page=self.page,
             columns=LEDGER_GRID_COLUMNS,
             rows=[],
             viewport_height=max(320, min(600, int((self.page.height or 760) * 0.55))),
@@ -2440,7 +2445,7 @@ class FinanceCenter:
         }
 
         def _kpi(controls, spacing: int = 8):
-            box = metric_row(controls, spacing=spacing)
+            box = metric_row(controls, spacing=spacing, page=self.page)
             box.visible = kpi_state["v"]
             kpi_state["boxes"].append(box)
             return box

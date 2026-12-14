@@ -65,8 +65,20 @@ def preset_select(value: str, on_change, *, label: str = "الفترة") -> Sear
     )
 
 
+def toolbar_row(page, controls: list[ft.Control], **kwargs) -> ft.Row:
+    """Keep desktop spacers, but give phone actions their natural width."""
+    from nano_offline.core.platform_capabilities import compact_layout
+    if compact_layout(page):
+        controls = [c for c in controls if not (isinstance(c, ft.Container) and c.expand and c.content is None)]
+        kwargs.update(scroll=ft.ScrollMode.AUTO, wrap=False)
+    return ft.Row(controls, **kwargs)
+
+
 def filter_bar(controls: list[ft.Control], *, spacing: int = 8) -> ft.Container:
     """One horizontally-scrollable toolbar row (never wraps, never narrows)."""
+    for control in controls:
+        if isinstance(control, SearchSelect) and not control.width:
+            control.width = 180
     return ft.Container(
         ft.Row(
             controls,
@@ -77,4 +89,4 @@ def filter_bar(controls: list[ft.Control], *, spacing: int = 8) -> ft.Container:
     )
 
 
-__all__ = ["PERIOD_PRESETS", "period_dates", "preset_select", "filter_bar"]
+__all__ = ["PERIOD_PRESETS", "period_dates", "preset_select", "filter_bar", "toolbar_row"]

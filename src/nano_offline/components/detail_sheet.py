@@ -69,7 +69,7 @@ def detail_section(title: str, content: ft.Control, *, subtitle: str | None = No
     if subtitle:
         heading.append(ft.Text(subtitle, size=10.5, color=Colors.TEXT_SECONDARY))
     return ft.Column(
-        [ft.Row(heading, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER), content],
+        [ft.Row(heading, spacing=8, scroll=ft.ScrollMode.AUTO, vertical_alignment=ft.CrossAxisAlignment.CENTER), content],
         spacing=6,
     )
 
@@ -159,6 +159,10 @@ def detail_sheet_content(
 ) -> ft.Container:
     """Build the shared detail-sheet canvas (fixed header/footer, scrolling
     middle). ``sections`` are usually ``detail_section(...)`` blocks."""
+    compact = width is not None and width < 600
+    if compact and trailing is not None:
+        actions = [trailing, *(actions or [])]
+        trailing = None
     header = sheets.sheet_header(
         title=title,
         subtitle=subtitle,
@@ -170,8 +174,14 @@ def detail_sheet_content(
     )
     fixed_top: list[ft.Control] = [ft.Row([sheets.sheet_handle()], alignment=ft.MainAxisAlignment.CENTER), header]
     if meta:
-        fixed_top.append(ft.Row(meta, spacing=8, wrap=True, run_spacing=8))
+        fixed_top.append(ft.Row(meta, spacing=8, wrap=not compact, scroll=ft.ScrollMode.AUTO if compact else None, run_spacing=8))
     if summary is not None:
+        if compact and isinstance(summary, ft.Row):
+            summary.scroll = ft.ScrollMode.AUTO
+            summary.wrap = False
+            for chip in summary.controls:
+                chip.expand = False
+                chip.width = chip.width or 180
         fixed_top.append(summary)
     fixed_top.append(ft.Divider(height=1, color=Colors.BORDER_ALT))
 
@@ -245,19 +255,20 @@ def detail_sheet_content(
                 actions,
                 spacing=8,
                 run_spacing=8,
-                wrap=True,
-                alignment=ft.MainAxisAlignment.CENTER,
+                wrap=not compact,
+                scroll=ft.ScrollMode.AUTO if compact else None,
+                alignment=ft.MainAxisAlignment.START if compact else ft.MainAxisAlignment.CENTER,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
         )
 
     root = ft.Column(
         [*fixed_top, *lower],
-        spacing=10,
+        spacing=5 if compact else 10,
         expand=True,
         horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
     )
-    return sheets.sheet_frame(root, width=width, height=height)
+    return sheets.sheet_frame(root, width=width, height=height, padding=ft.padding.all(8) if compact else None)
 
 
 def open_detail_sheet(page, **kwargs) -> ft.BottomSheet:

@@ -128,6 +128,10 @@ jobs:
       - name: Verify native files
         run: |
           python tools/verify_flet_native_files_registration.py build/flutter
+          shopt -s globstar nullglob
+          apks=(build/apk/**/*.apk)
+          [[ ${#apks[@]} -eq 1 ]] || { echo 'Expected one release APK'; exit 1; }
+          cp "${apks[0]}" "cashir كاشير.apk"
 
       - name: Upload build log
         if: always()
@@ -139,13 +143,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: nano-release-apk
-          # flet names the output app-release.apk (any flavour) — glob so a
-          # rename in flet can't silently upload nothing. if-no-files-found:
-          # error makes a missing APK fail the job loudly instead of a
-          # hollow "success".
-          path: |
-            build/apk/*.apk
-            build/apk/**/app-release.apk
+          name: cashir كاشير
+          path: "cashir كاشير.apk"
           if-no-files-found: error
           retention-days: 14

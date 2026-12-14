@@ -3363,7 +3363,23 @@ class AdminCenter:
             value=grid_settings.column_tint(sset),
         )
 
+        from nano_offline.core.platform_capabilities import compact_layout
+        phone_layout = compact_layout(self.page)
+        if phone_layout:
+            for toggle in (theme_mode_toggle, font_size_field, print_size_field):
+                toggle.scroll = ft.ScrollMode.AUTO
+                for chip in toggle.controls:
+                    chip.expand = False
+        remote_theme = getattr(self.ctx.auth, "is_remote", False)
+        if remote_theme:
+            theme_mode_toggle.disabled = True
+            theme_schedule_switch.disabled = True
+            theme_schedule_row.disabled = True
+
         def save_theme_settings(_):
+            if remote_theme:
+                self._notify("تُعدّل إعدادات المظهر على الخادم")
+                return False
             theme_settings.set_mode_preference(sset, theme_mode_toggle.value)
             theme_settings.set_schedule(
                 sset,
@@ -3998,6 +4014,7 @@ class AdminCenter:
                 "المظهر والوضع الليلي",
                 [
                     ft.Text(
+                        "يتبع الهاتف مظهر الخادم عند تسجيل الدخول. عدّل المظهر من جهاز الخادم." if remote_theme else
                         "اختر مظهر التطبيق، أو اتركه يتبع النظام تلقائيًا. يمكن أيضًا "
                         "تفعيل وضع ليلي ذكي يعمل تلقائيًا خلال ساعات محددة من اليوم "
                         "بغض النظر عن الاختيار أعلاه — مثاليًا للعمل المسائي دون إجهاد للعين.",
@@ -4076,18 +4093,19 @@ class AdminCenter:
                     ft.Divider(height=1, color=Colors.BACKGROUND_ALT),
                     ft.Text("عرض التفاصيل", size=12, weight=ft.FontWeight.W_600),
                     ft.Text(
+                        "تفتح التفاصيل على الهاتف في نافذة بعرض الشاشة، مع إبقاء التبويبات عند اختيارها." if phone_layout else
                         "طريقة فتح تفاصيل الصف عند النقر عليه. «لوحة جانبية» تفتح التفاصيل "
                         "بجانب القائمة عائمةً فوقها أو كتقسيم قابل للسحب.",
                         size=11, color=Colors.TEXT_FAINT,
                     ),
                     SearchSelect(
                         label="النمط",
-                        choices=[("sheet", "شيت من الأسفل"), ("panel", "لوحة جانبية"), ("tabs", "لوحة بتبويبات (ثابتة)")],
+                        choices=[("sheet", "شيت من الأسفل"), ("panel", "لوحة جانبية"), ("tabs", "لوحة بتبويبات" if phone_layout else "لوحة بتبويبات (ثابتة)")],
                         value=dv.mode(self.ctx.settings),
                         allow_clear=False, dropdown=True,
                         on_change=lambda e: self._save_detail_view(dv.MODE_KEY, e.control.value),
                     ),
-                    SearchSelect(
+                    *([] if phone_layout else [SearchSelect(
                         label="موضع اللوحة",
                         choices=[("right", "يمين"), ("left", "يسار")],
                         value=dv.placement(self.ctx.settings),
@@ -4106,7 +4124,7 @@ class AdminCenter:
                         value=str(dv.width(self.ctx.settings)),
                         keyboard_type=ft.KeyboardType.NUMBER,
                         on_change=lambda e: self._save_detail_view(dv.WIDTH_KEY, e.control.value),
-                    ),
+                    )]),
                     ft.Switch(
                         label="توسيع الصف داخل الجدول",
                         value=dv.row_expand(self.ctx.settings),

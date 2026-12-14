@@ -21,6 +21,7 @@ with tempdir(prefix="qeid-client-") as td:
     ctx = AppContext.create(Path(td) / "nano.db")
     ctx.auth.create_initial_admin("admin", "المدير", PASSWORD)
     ctx.settings.set("company_name", "متجر الخادم")
+    ctx.settings.set("theme_mode", "light")
     ctx.items.create(name="شاي", barcode="6221031400099", selling_price=5.0, purchase_price=2.0, quantity=20)
 
     server = LanApiServer(ctx, host="127.0.0.1", port=0)
@@ -42,7 +43,8 @@ with tempdir(prefix="qeid-client-") as td:
 
         # shared settings come from the server; device-local ones stay local
         assert client.settings.get("company_name") == "متجر الخادم"
-        assert client.settings.get("theme_mode") == "dark"
+        assert client.settings.get("theme_mode") == "light"
+        assert client.settings.get_all()["theme_mode"] == "light"
 
         # device-local write is local; a shared write is refused
         client.settings.set("print_layout_pos", "roll")

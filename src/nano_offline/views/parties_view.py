@@ -7,6 +7,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 import flet as ft
+from nano_offline.components.filter_bar import toolbar_row
+from nano_offline.components.metric_row import metric_row
 
 from nano_offline.core.toast import toast
 from nano_offline.core.party_reliability import grade_party
@@ -92,7 +94,7 @@ class PartyCenter:
         # Same paging as the items/invoices screens: build only a page of
         # rows at a time instead of every matching customer/supplier.
         render_limit = {"n": 100}
-        summary_row = ft.ResponsiveRow(spacing=8, run_spacing=8)
+        summary_row = metric_row([], page=page)
 
         # ---- desktop grid (same spreadsheet treatment as items/invoices) --
         grid_sort = {"key": None, "dir": None}
@@ -969,7 +971,7 @@ class PartyCenter:
                 bulk_bar.visible = False
                 bulk_bar.content = None
             else:
-                bulk_bar.content = ft.Row(
+                bulk_bar.content = toolbar_row(self.page,
                     [
                         ft.Icon(ft.Icons.CHECK_BOX, size=16, color=Colors.PRIMARY),
                         ft.Text(f"تم تحديد {len(rows_out)}", size=12, weight=ft.FontWeight.W_600, color=Colors.PRIMARY_DARK),
@@ -1122,7 +1124,7 @@ class PartyCenter:
                 small_metric(f"عدد {title}", str(len(all_parties)), ft.Icons.GROUP_OUTLINED, Colors.PRIMARY),
                 small_metric("إجمالي الأرصدة", _total_label, ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, Colors.SUCCESS if total_balance >= 0 else Colors.DANGER),
                 small_metric("حسابات بحركة", str(positive), ft.Icons.SYNC_ALT, Colors.PURPLE),
-            ])
+            ], page=page)
             outstanding_state["map"] = outstanding_map
             if grid_sort["key"]:
                 sort_key = grid_sort["key"]
@@ -1202,7 +1204,7 @@ class PartyCenter:
         # party list, and the primary "إضافة" action stays one tap away at
         # the bottom instead of scrolling off with the list.
         sticky_top = ft.Container(
-            ft.Row(
+            toolbar_row(self.page,
                 [
                     ft.Container(search, width=280),
                     ft.Container(expand=True),

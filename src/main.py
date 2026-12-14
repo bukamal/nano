@@ -84,6 +84,10 @@ def _resolve_and_set_theme(page: ft.Page, ctx: AppContext) -> str:
         system_dark = page.platform_brightness == ft.Brightness.DARK
     except Exception:
         system_dark = False
+    if getattr(ctx.auth, "is_remote", False):
+        # Older hosts expose only the saved preference and schedule. Never
+        # substitute Android's brightness for the Windows system preference.
+        system_dark = ctx.settings.get("theme_host_brightness", "light") == "dark"
     effective = theme_settings.resolve_effective_mode(ctx.settings, system_is_dark=system_dark)
     theme.set_mode(effective)
     theme.set_brand_accent(ctx.settings.get("invoice_color"))

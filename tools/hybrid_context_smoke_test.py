@@ -23,6 +23,7 @@ with tempdir(prefix="qeid-hybrid-") as td:
     server_ctx = AppContext.create(Path(td) / "server.db")
     server_ctx.auth.create_initial_admin("admin", "المدير", PASSWORD)
     server_ctx.settings.set("company_name", "متجر الخادم")
+    server_ctx.settings.set("theme_mode", "dark")
     server_ctx.items.create(name="قهوة", barcode="6221031400077", selling_price=8.0, purchase_price=3.0, quantity=30)
 
     server = LanApiServer(server_ctx, host="127.0.0.1", port=0)
@@ -54,7 +55,7 @@ with tempdir(prefix="qeid-hybrid-") as td:
 
         # Settings: shared from the server, device-local from the file.
         assert ctx.settings.get("company_name") == "متجر الخادم"
-        assert ctx.settings.get("theme_mode") == "light"
+        assert ctx.settings.get("theme_mode") == "dark"
         try:
             ctx.settings.set("company_name", "x")
             raise AssertionError("shared settings must not be writable from a client")

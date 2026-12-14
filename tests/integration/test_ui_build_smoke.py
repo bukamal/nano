@@ -172,6 +172,49 @@ def test_invoice_screen_builds():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_phone_finance_reports_and_tabbed_details():
+    from nano_offline.components import DataGrid
+    from nano_offline.views.finance_view import FinanceCenter
+    from nano_offline.views.reports_view import ReportsCenter
+    from nano_offline.views.cashboxes_view import CashboxesCenter
+
+    def grids(control):
+        if isinstance(control, DataGrid):
+            yield control
+        else:
+            for child in control._get_children():
+                yield from grids(child)
+
+    ctx, tmp = _ctx()
+    try:
+        page, content = FakePage(), ft.Container()
+        page.width, page.height, page.platform = 320, 640, "android"
+        ctx.settings.set_many({"ui.detail_view_mode": "tabs", "ui.detail_panel_width": "760"})
+        finance = FinanceCenter(page, ctx, content)
+        reports = ReportsCenter(page, ctx, content)
+        for build, count in ((finance.show_overview, 3), (finance.show_ledger, 1),
+                             (lambda: reports.show_report("balance"), 3)):
+            build()
+            if count == 3 and reports._report_key == "balance":
+                reports.body.controls = reports._render_balance(ctx.reports.balance_sheet())
+            tables = list(grids(content))
+            assert len(tables) == count
+            for grid in tables:
+                viewport = grid.controls[0]
+                assert viewport.scroll == ft.ScrollMode.AUTO
+                assert viewport.controls[0].width > page.width
+            assert page.on_keyboard_event is None
+        boxes = CashboxesCenter(page, ctx, content)
+        boxes.show_center()
+        boxes.show_detail(ctx.cashboxes.list_boxes()[0])
+        sheet = page.opened[-1]
+        assert isinstance(sheet, ft.BottomSheet)
+        assert sheet.content.width <= page.width and sheet.content.height <= page.height
+        assert sheet.content.content.controls[-1].scroll == ft.ScrollMode.AUTO
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_finance_screen_builds():
     from nano_offline.views.finance_view import FinanceCenter
 

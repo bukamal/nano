@@ -25,7 +25,7 @@ assert remote_settings.server_url({remote_settings.SERVER_URL_KEY: "192.168.1.10
 assert remote_settings.server_token({remote_settings.SERVER_TOKEN_KEY: " abc "}) == "abc"
 
 # --- device-local classification --------------------------------------------
-assert is_device_local("theme_mode") is True
+assert is_device_local("theme_mode") is False
 assert is_device_local("print_layout_pos") is True
 assert is_device_local("ui.dashboard_kpis_visible.7") is True
 assert is_device_local("company_name") is False

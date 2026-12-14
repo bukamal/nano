@@ -5,7 +5,7 @@ from __future__ import annotations
 Exposes the shared, allow-listed business services as remote proxies, a network
 ``auth`` (:class:`ClientAuth`), and a ``settings`` wrapper that reads shared
 business settings from the server while keeping *device-local* preferences
-(theme, print profile, layout...) in a local file.
+(print profile, layout...) in a local file.
 
 Phase 4 delivers the data + auth foundation. Wiring the whole desktop UI into
 client mode is deferred: some services (license, notifications, backup) have no
@@ -47,7 +47,7 @@ class ClientSettings:
             data.update(self._transport.call("settings", "get_all") or {})
         except Exception:
             pass
-        data.update(self._prefs.get_all())
+        data.update({k: v for k, v in self._prefs.get_all().items() if is_device_local(k)})
         return data
 
     def set(self, key: str, value) -> None:

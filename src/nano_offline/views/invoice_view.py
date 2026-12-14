@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import flet as ft
+from nano_offline.components.filter_bar import toolbar_row
 
 from nano_offline.core.toast import toast
 from nano_offline.core.home_widget import refresh_home_widget
@@ -1391,7 +1392,7 @@ class InvoiceCenter:
                     bulk_bar.visible = False
                     bulk_bar.content = None
                 else:
-                    bulk_bar.content = ft.Row(
+                    bulk_bar.content = toolbar_row(self.page,
                         [
                             ft.Icon(ft.Icons.CHECK_BOX, size=16, color=Colors.PRIMARY),
                             ft.Text(f"تم تحديد {len(rows)}", size=12, weight=ft.FontWeight.W_600, color=Colors.PRIMARY_DARK),
@@ -1708,7 +1709,7 @@ class InvoiceCenter:
             # groups, then an expand spacer and the actions. No outer wrap=True
             # (that with an expand child is an invalid Wrap+Expanded layout).
             sticky_header = ft.Container(
-                ft.Row(
+                toolbar_row(self.page,
                     [
                         ft.Container(search, width=280),
                         type_filter_row,
@@ -1734,7 +1735,7 @@ class InvoiceCenter:
                     kpi_card("المستحق على الموردين", _outstanding_disp, ft.Icons.SCHEDULE, Colors.ORANGE, on_tap=lambda _: set_filter("status", "outstanding")),
                     kpi_card("فواتير مفتوحة", str(open_count), ft.Icons.RECEIPT_LONG_OUTLINED, Colors.PRIMARY, on_tap=lambda _: set_filter("status", "outstanding")),
                     kpi_card("إجمالي الفواتير", f"{total_invoices_count:,}", ft.Icons.INVENTORY_2_OUTLINED, Colors.PURPLE),
-                ], spacing=8)
+                ], spacing=8, page=self.page)
             elif mode == "sale":
                 kpi_cards = metric_row([
                     kpi_card("إجمالي المبيعات", _sales_disp, ft.Icons.TRENDING_UP, Colors.SUCCESS, on_tap=lambda _: set_filter("type", "sale")),
@@ -1742,14 +1743,14 @@ class InvoiceCenter:
                     kpi_card("المستحق", _outstanding_disp, ft.Icons.SCHEDULE, Colors.ORANGE, on_tap=lambda _: set_filter("status", "outstanding")),
                     kpi_card("فواتير مفتوحة", str(open_count), ft.Icons.RECEIPT_LONG_OUTLINED, Colors.PRIMARY, on_tap=lambda _: set_filter("status", "outstanding")),
                     kpi_card("إجمالي الفواتير", f"{total_invoices_count:,}", ft.Icons.INVENTORY_2_OUTLINED, Colors.PURPLE),
-                ], spacing=8)
+                ], spacing=8, page=self.page)
             else:
                 kpi_cards = metric_row([
                     kpi_card("إجمالي المبيعات", _sales_disp, ft.Icons.TRENDING_UP, Colors.SUCCESS, on_tap=lambda _: set_filter("type", "sale")),
                     kpi_card("المستحق", _outstanding_disp, ft.Icons.SCHEDULE, Colors.ORANGE, on_tap=lambda _: set_filter("status", "outstanding")),
                     kpi_card("فواتير مفتوحة", str(open_count), ft.Icons.RECEIPT_LONG_OUTLINED, Colors.PRIMARY, on_tap=lambda _: set_filter("status", "outstanding")),
                     kpi_card("إجمالي الفواتير", f"{total_invoices_count:,}", ft.Icons.INVENTORY_2_OUTLINED, Colors.PURPLE),
-                ], spacing=8)
+                ], spacing=8, page=self.page)
             kpi_collapsed = {
                 "v": self.ctx.settings.get("ui.invoices_kpi_collapsed", "true").strip().lower()
                 in ("1", "true", "yes", "on")
@@ -5921,7 +5922,7 @@ class InvoiceCenter:
                                 padding=ft.padding.symmetric(horizontal=10, vertical=7), bgcolor=Colors.PRIMARY_BG, border_radius=14,
                             ),
                         ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True,
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN, scroll=ft.ScrollMode.AUTO,
                     ),
                     type_dd,
                 ],

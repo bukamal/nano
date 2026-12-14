@@ -3,7 +3,7 @@ from __future__ import annotations
 """Device-local preferences, kept out of the shared database.
 
 In client/server mode the ``settings`` table is shared (business config lives
-on the central server), but some choices belong to *this device* -- theme,
+on the central server), but some choices belong to *this device* --
 print profile, dashboard layout, sound. This module classifies those keys and
 stores them in a small JSON file next to the database (the same pattern auth
 uses for ``login_prefs.json``), so a client can read shared settings from the
@@ -24,10 +24,15 @@ _EXPLICIT_DEVICE_KEYS = frozenset({
     "sound_enabled",
     "sound_volume",
     "sound_scheme",
+    "ui.finance_summary_visible",
+    "ui.finance_kpi_visible",
+    "ui.reports_kpi_visible",
+    "ui.parties_summary_visible",
+    "ui.invoices_kpi_collapsed",
 })
 
 #: Prefixes that mark a whole family of device-local keys.
-_DEVICE_PREFIXES = ("theme_", "print_layout", "print_roll_width", "ui.dashboard_")
+_DEVICE_PREFIXES = ("print_layout", "print_roll_width", "ui.dashboard_")
 
 
 def is_device_local(key: str) -> bool:
@@ -35,7 +40,9 @@ def is_device_local(key: str) -> bool:
     text = str(key or "")
     if text in _EXPLICIT_DEVICE_KEYS:
         return True
-    return text.startswith(_DEVICE_PREFIXES)
+    return text.startswith(_DEVICE_PREFIXES) or (
+        text.startswith("ui.") and text.endswith(("_density", "_hidden_columns"))
+    )
 
 
 class LocalPrefs:

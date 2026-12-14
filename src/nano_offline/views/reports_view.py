@@ -14,7 +14,7 @@ from nano_offline.core.toast import toast
 
 from nano_offline.components import DataGrid, GridColumn, SearchSelect, DateChip, empty_state
 from nano_offline.components.tab_strip import make_tab_item, set_tab_active, tab_bar
-from nano_offline.components.filter_bar import period_dates, PERIOD_PRESETS
+from nano_offline.components.filter_bar import period_dates, PERIOD_PRESETS, toolbar_row
 from nano_offline.components.print_profile import apply_print_profile, open_print_profile_dialog
 from nano_offline.core.theme import Colors, Radius, Shadow
 from nano_offline.core import privacy
@@ -132,7 +132,7 @@ class ReportsCenter:
         from nano_offline.components import metric_row as _metric_row
 
         box = ft.Container(
-            _metric_row(cards, mobile_cols=mobile_cols, spacing=spacing),
+            _metric_row(cards, mobile_cols=mobile_cols, spacing=spacing, page=self.page),
             visible=self._kpi_visible,
         )
         self._kpi_boxes.append(box)
@@ -186,7 +186,7 @@ class ReportsCenter:
         )
 
     def _section_title(self, icon, text: str) -> ft.Row:
-        return ft.Row(
+        return toolbar_row(self.page,
             [
                 ft.Icon(icon, size=17, color=Colors.PRIMARY),
                 ft.Text(text, size=15.5, weight=ft.FontWeight.BOLD, color=Colors.TEXT_PRIMARY),
@@ -271,6 +271,7 @@ class ReportsCenter:
         # snapshot columns.
         live_keys = live_keys or set()
         grid = DataGrid(
+            layout_page=self.page,
             columns=columns,
             rows=rows,
             viewport_height=height,
@@ -518,7 +519,7 @@ class ReportsCenter:
             ft.Column(
                 [
                     report_picker,
-                    ft.Row(
+                    toolbar_row(self.page,
                         [
                             self.date_from,
                             self.date_to,
@@ -1273,7 +1274,7 @@ class ReportsCenter:
                     ft.Column(
                         [
                             ft.Text("المؤشر الموسمي حسب الشهر التقويمي (أعلى من 1.05 = ذروة موسمية)", size=10.5, color=Colors.TEXT_SECONDARY),
-                            ft.Row(chips, spacing=6, wrap=True),
+                            toolbar_row(self.page, chips, spacing=6, wrap=True),
                         ],
                         spacing=8,
                     ),

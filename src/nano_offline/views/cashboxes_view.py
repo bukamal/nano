@@ -139,6 +139,7 @@ class CashboxesCenter:
             viewport_height=420, boxed=True, empty_text="لا توجد صناديق",
         )
         self._grid = grid
+        from nano_offline.components.filter_bar import toolbar_row
         self._detail = DetailPanel(self.page, self.ctx.settings)
         self.content.content = self._detail.mount(ft.Column(
             [
@@ -146,8 +147,8 @@ class CashboxesCenter:
                     self._kpi("إجمالي النقد", (privacy.MASK_TEXT if privacy.hidden(self.ctx) else currency.format_display_value(total_disp, self.ctx.settings)), ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, Colors.SUCCESS),
                     self._kpi("عدد الصناديق", str(len([b for b in boxes if b.get('is_active')])), ft.Icons.SAVINGS_OUTLINED, Colors.PRIMARY),
                     self._kpi("الصندوق الافتراضي", default_name, ft.Icons.STAR_ROUNDED, Colors.WARNING),
-                ], spacing=10),
-                ft.Row(
+                ], spacing=10, page=self.page),
+                toolbar_row(self.page,
                     [
                         primary_button("صندوق جديد / تهيئة", icon=ft.Icons.ADD_CIRCLE_OUTLINE, on_click=lambda _: self._open_setup_sheet(), width=None, size="md"),
                         secondary_button("أرصدة افتتاحية", icon=ft.Icons.SAVINGS_OUTLINED, on_click=lambda _: self._open_setup_sheet(openings=True), width=None, size="md"),

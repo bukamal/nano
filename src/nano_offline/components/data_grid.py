@@ -121,6 +121,7 @@ class DataGrid(ft.Column):
         columns: list[GridColumn],
         rows: list[dict] | None = None,
         page: ft.Page | None = None,
+        layout_page: ft.Page | None = None,
         on_cell_commit: Callable[[int, str, object], None] | None = None,
         on_row_activate: Callable[[dict], None] | None = None,
         on_pick: Callable[[int, GridColumn], None] | None = None,
@@ -332,8 +333,9 @@ class DataGrid(ft.Column):
             card.shadow = Shadow.SM
         # Scroll the card as a whole: the header, lines and footer must move
         # together while the body retains its independent vertical scrolling.
-        from nano_offline.core.platform_capabilities import compact_layout
-        self._phone_card = card if compact_layout(page) else None
+        # Read-only grids need screen geometry without taking over keyboard focus.
+        from nano_offline.core.platform_capabilities import IS_ANDROID, compact_layout
+        self._phone_card = card if IS_ANDROID or compact_layout(layout_page or page) else None
         if self._phone_card is not None:
             card.expand = False
             card.width = self._phone_width()
@@ -344,7 +346,7 @@ class DataGrid(ft.Column):
             )
         else:
             viewport = card
-        super().__init__(controls=[viewport], spacing=0, expand=True)
+        super().__init__(controls=[viewport], spacing=0, expand=not bool(viewport_height) if self._phone_card is not None else True)
         self._render_body()
         if page is not None:
             self.attach()
