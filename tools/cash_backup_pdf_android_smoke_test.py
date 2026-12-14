@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import tempfile
+import re
 from pathlib import Path
 
 from nano_offline.app_context import AppContext
 from nano_offline.services.invoice_service import InvoiceLineInput
+from nano_offline.core.fsutil import tempdir
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # Core accounting invariant: anonymous sale/purchase is settled in full as cash.
-with tempfile.TemporaryDirectory(prefix="nano-cash-default-") as td:
+with tempdir(prefix="nano-cash-default-") as td:
     ctx = AppContext.create(Path(td) / "nano.db")
 
     sale_id = ctx.invoices.create_invoice(
@@ -57,14 +58,16 @@ invoice_ui = (ROOT / "src/nano_offline/views/invoice_view.py").read_text(encodin
 pos_ui = (ROOT / "src/nano_offline/views/pos_view.py").read_text(encoding="utf-8")
 
 # PDF must be materialized, then shared through the same share_file/shareXFiles path as backups.
-for needle in ['invoke_method_async("create_pdf"', 'mime_type="application/pdf"']:
-    assert needle in native_py, needle
+# Match the call, not a single-line formatting: the argument list is multi-line
+# now that create_pdf takes the paper-profile arguments (paper_layout/roll_width_mm).
+assert re.search(r'invoke_method_async\(\s*"create_pdf"', native_py), "create_pdf bridge call"
+assert 'mime_type="application/pdf"' in native_py
 for needle in ["shareXFiles", "XFile"]:
     assert needle in native_dart, needle
 assert "Printing.sharePdf" not in native_dart
 
 # Android backup import opens FileType.any (extensions=None) then validates and persists locally.
-for needle in ["extensions=None", "validate_backup, source", "shutil.copy2", "validate_backup, target", "إنشاء ومشاركة نسخة"]:
+for needle in ["extensions=None", "pick_file(", "self._restore_flow.open", "copy_source=True", "إنشاء ومشاركة نسخة"]:
     assert needle in admin, needle
 assert "FileType.any" in native_dart
 

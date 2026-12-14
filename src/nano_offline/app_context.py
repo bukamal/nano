@@ -4,12 +4,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from nano_offline.core.database import Database
+from nano_offline.core import derived_state
 from nano_offline.repositories.definitions_repository import DefinitionsRepository
 from nano_offline.repositories.item_repository import ItemRepository
 from nano_offline.repositories.party_repository import PartyRepository
+from nano_offline.repositories.section_repository import SectionRepository
 from nano_offline.repositories.settings_repository import SettingsRepository
 from nano_offline.repositories.stocktake_repository import StocktakeRepository
+from nano_offline.repositories.table_repository import TableRepository
 from nano_offline.services.auth_service import AuthService
+from nano_offline.services.audit_service import AuditService
 from nano_offline.services.backup_service import BackupService
 from nano_offline.services.dashboard_service import DashboardService
 from nano_offline.services.document_service import DocumentService
@@ -21,10 +25,12 @@ from nano_offline.services.external_notifications import ExternalNotificationSer
 from nano_offline.services.notification_service import NotificationService
 from nano_offline.services.payment_service import PaymentService
 from nano_offline.services.reporting_service import ReportingService
+from nano_offline.services.section_print_service import SectionPrintService
 from nano_offline.services.statement_service import StatementService
 from nano_offline.services.stocktake_service import StocktakeService
 from nano_offline.services.smart_assistant_service import SmartAssistantService
 from nano_offline.services.cash_day_close_service import CashDayCloseService
+from nano_offline.services.cashbox_service import CashboxService
 from nano_offline.services.owner_pulse_service import OwnerPulseService
 from nano_offline.services.crisis_mode_service import CrisisModeService
 from nano_offline.services.party_trust_service import PartyTrustService
@@ -48,13 +54,18 @@ class AppContext:
     dashboard: DashboardService
     documents: DocumentService
     settings: SettingsRepository
+    sections: SectionRepository
+    section_print: SectionPrintService
+    tables: TableRepository
     auth: AuthService
+    audit: AuditService
     backup: BackupService
     license: LicenseService
     notifications: NotificationService
     external_notifications: ExternalNotificationService
     smart_assistant: SmartAssistantService
     cash_day_close: CashDayCloseService
+    cashboxes: CashboxService
     stocktake: StocktakeService
     owner_pulse: OwnerPulseService
     crisis_mode: CrisisModeService
@@ -64,24 +75,37 @@ class AppContext:
     voice_learning: object
 
     @classmethod
-    def create(cls, db_path: str | Path) -> "AppContext":
+    def create(cls, db_path: str | Path, *, progress=None, cancel=None) -> "AppContext":
         db = Database(db_path)
         db.initialize()
         invoices = InvoiceService(db)
         expenses = ExpenseService(db)
-        # Required after phase-2 -> phase-3 migration: initial invoice payments
-        # become explicit payment/allocation rows and all balances are reconciled.
-        invoices.rebuild_derived_state()
-        expenses.rebuild_ledger()
+        # Skip the (potentially minute-long) rebuild when the last session left
+        # derived state clean at the current schema version with matching source
+        # counts. A fresh/legacy/restored database, or any raw change, does not
+        # match and therefore rebuilds exactly once.
+        if not derived_state.is_clean(db):
+            invoices.rebuild_derived_state(progress=progress, cancel=cancel)
+            expenses.rebuild_ledger()
+        # Print stations: sale invoices fan out to each section's network
+        # ESC/POS printer (see SectionPrintService).
+        sections_repo = SectionRepository(db)
+        section_print_svc = SectionPrintService(db, sections_repo)
+        invoices.section_print = section_print_svc
+        documents_svc = DocumentService(db, invoices, StatementService(db))
+        # System (Windows) printers print the station ticket as a document, so
+        # the service needs an HTML builder for it.
+        section_print_svc.set_html_builder(documents_svc.section_ticket_html)
         auth = AuthService(db)
         backup = BackupService(db)
         items_repo = ItemRepository(db)
         stocktake_repo = StocktakeRepository(db)
         settings_repo = SettingsRepository(db)
         dashboard_svc = DashboardService(db)
+        reports_svc = ReportingService(db)
         license_svc = LicenseService(db)
         notifications_svc = NotificationService(
-            db, settings_repo, items_repo, ReportingService(db), license_svc, dashboard_svc
+            db, settings_repo, items_repo, reports_svc, license_svc, dashboard_svc
         )
         external_notifications_svc = ExternalNotificationService(db, settings_repo, notifications_svc)
         # PHASE11.1: wire the immediate-push hook -- the moment the rules
@@ -134,18 +158,23 @@ class AppContext:
             payments=PaymentService(db),
             expenses=expenses,
             statements=StatementService(db),
-            reports=ReportingService(db),
+            reports=reports_svc,
             forecast=ForecastService(db),
             dashboard=dashboard_svc,
-            documents=DocumentService(db, invoices, StatementService(db)),
+            documents=documents_svc,
             settings=settings_repo,
+            sections=sections_repo,
+            section_print=section_print_svc,
+            tables=TableRepository(db),
             auth=auth,
+            audit=AuditService(db),
             backup=backup,
             license=license_svc,
             notifications=notifications_svc,
             external_notifications=external_notifications_svc,
             smart_assistant=smart_assistant_svc,
             cash_day_close=CashDayCloseService(db),
+            cashboxes=CashboxService(db),
             stocktake=StocktakeService(db, items_repo, stocktake_repo, auth),
             owner_pulse=owner_pulse_svc,
             crisis_mode=crisis_mode_svc,
@@ -155,7 +184,11 @@ class AppContext:
             voice_learning=voice_learning_svc,
         )
 
-    def reload(self, db_path: str | Path) -> None:
+    def database_path(self):
+        """Path of this context's SQLite file (local installs only)."""
+        return self.db.path
+
+    def reload(self, db_path: str | Path, *, progress=None, cancel=None) -> None:
         """Rebuild every repository/service against a freshly-opened ``Database``.
 
         ``Database.connect()`` already opens a new sqlite3 connection by path
@@ -180,6 +213,6 @@ class AppContext:
         against the restored data instead of showing stale, already-rendered
         rows from before the restore.
         """
-        fresh = AppContext.create(db_path)
+        fresh = AppContext.create(db_path, progress=progress, cancel=cancel)
         for field_name in self.__dataclass_fields__:
             setattr(self, field_name, getattr(fresh, field_name))

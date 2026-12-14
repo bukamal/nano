@@ -9,9 +9,10 @@ import flet as ft
 from nano_offline.core.toast import toast
 from nano_offline.core import sound as sound_engine
 
-from nano_offline.components import SelectAllTextField
+from nano_offline.components import DataGrid, GridColumn, SelectAllTextField
 from nano_offline.components.buttons import header_close_button
 from nano_offline.components.form_sheet import new_form_sheet
+from nano_offline.core.platform_capabilities import feature_status
 from nano_offline.core.theme import Colors, IconSize, Radius, SEVERITY_STYLE, Shadow
 
 _RULE_META = [
@@ -52,6 +53,7 @@ class NotificationCenter:
         native_files=None,
         on_title_change: Callable | None = None,
         on_navigate: Callable[[str], None] | None = None,
+        on_open_settings: Callable[[], None] | None = None,
     ):
         self.page = page
         self.ctx = ctx
@@ -59,6 +61,7 @@ class NotificationCenter:
         self.native_files = native_files
         self.on_title_change = on_title_change
         self.on_navigate = on_navigate
+        self.on_open_settings = on_open_settings
         self.badge = ft.Container(
             width=17, height=17, border_radius=9, bgcolor=Colors.DANGER, visible=False,
             alignment=ft.alignment.center,
@@ -104,7 +107,15 @@ class NotificationCenter:
         """Reflect both *how many* alerts are unread and *how urgent* the
         worst of them is -- a red "3" reads very differently from an amber
         "3", and a lone urgent alert should stand out even among several
-        low-priority ones."""
+        low-priority ones.
+
+        Reads cached/recorded counts only; the rules engine is kicked off
+        on a throttled background thread so this per-navigation call never
+        freezes the UI (see NotificationService.sync_in_background)."""
+        try:
+            self.ctx.notifications.sync_in_background()
+        except Exception:
+            pass
         try:
             summary = self.ctx.notifications.unread_summary()
         except Exception:
@@ -180,7 +191,17 @@ class NotificationCenter:
         sheet = new_form_sheet()
         state = {"filter": "all"}
         chip_refs: dict[str, ft.Container] = {}
-        list_column = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=420)
+        page_width = int(self.page.width or 420)
+        panel_width = max(280, min(1120, page_width - 32))
+        panel_height = max(
+            260,
+            min(560, int((self.page.height or 760) * (0.62 if page_width >= 800 else 0.34))),
+        )
+        sheet.size_constraints = ft.BoxConstraints(min_width=panel_width, max_width=panel_width)
+        current_session = self.ctx.auth.current()
+        can_manage_settings = bool(current_session and current_session.can("admin"))
+        decision_column = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=panel_height)
+        list_column = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=panel_height)
         count_text = ft.Text("", size=11, color=Colors.TEXT_FAINT)
 
         def close(_=None):
@@ -188,7 +209,10 @@ class NotificationCenter:
 
         def open_settings(_=None):
             close()
-            self.show_settings()
+            if self.on_open_settings:
+                self.on_open_settings()
+            else:
+                self.show_settings()
 
         def filtered_rows(filter_key: str) -> list[dict]:
             if filter_key == "unread":
@@ -242,11 +266,10 @@ class NotificationCenter:
                 chip.content.color = Colors.WHITE if active else Colors.TEXT_MUTED
             rows = filtered_rows(filter_key)
             count_text.value = f"{len(rows)} تنبيه" if filter_key != "all" else f"{len(all_rows)} تنبيه"
-            controls: list[ft.Control] = []
+            decision_controls: list[ft.Control] = []
             if filter_key == "all" and decisions:
-                controls.append(ft.Text("قرارات مقترحة", size=12, weight=ft.FontWeight.BOLD, color=Colors.TEXT_SECONDARY))
                 for d in decisions[:5]:
-                    controls.append(
+                    decision_controls.append(
                         ft.Container(
                             ft.Row(
                                 [
@@ -270,8 +293,20 @@ class NotificationCenter:
                             ink=True,
                         )
                     )
-                controls.append(ft.Divider(height=8, color=Colors.BORDER))
-                controls.append(ft.Text("سجل التنبيهات", size=12, weight=ft.FontWeight.BOLD, color=Colors.TEXT_SECONDARY))
+            decision_column.controls = decision_controls or [
+                ft.Container(
+                    ft.Text(
+                        "تظهر القرارات المقترحة عند اختيار «الكل»." if filter_key != "all" else "لا توجد قرارات مقترحة الآن.",
+                        size=11,
+                        color=Colors.TEXT_FAINT,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                    alignment=ft.alignment.center,
+                    padding=16,
+                )
+            ]
+            decision_panel.visible = filter_key == "all" and bool(decisions)
+            controls: list[ft.Control] = []
             if not rows:
                 controls.append(
                     ft.Container(
@@ -321,12 +356,37 @@ class NotificationCenter:
 
         filter_row = ft.Row([make_chip(k, l) for k, l in _FILTERS], spacing=6)
 
+        decision_panel = ft.Container(
+            ft.Column(
+                [
+                    ft.Text("قرارات مقترحة", size=13, weight=ft.FontWeight.BOLD, color=Colors.TEXT_SECONDARY),
+                    decision_column,
+                ],
+                spacing=8,
+            ),
+            padding=12,
+            bgcolor=Colors.BACKGROUND,
+            border=ft.border.all(1, Colors.BORDER),
+            border_radius=Radius.LG,
+            col={"xs": 12, "md": 5},
+        )
+        alerts_panel = ft.Container(
+            ft.Column(
+                [
+                    ft.Text("سجل التنبيهات", size=13, weight=ft.FontWeight.BOLD, color=Colors.TEXT_SECONDARY),
+                    list_column,
+                ],
+                spacing=8,
+            ),
+            col={"xs": 12, "md": 7},
+        )
+        panels = ft.ResponsiveRow([decision_panel, alerts_panel], spacing=12, run_spacing=12, rtl=True)
         body = ft.Column(
             [
                 ft.Row(
                     [
                         ft.Text("التنبيهات", size=16, weight=ft.FontWeight.BOLD, expand=True),
-                        ft.IconButton(ft.Icons.SETTINGS_OUTLINED, icon_size=IconSize.HEADER, icon_color=Colors.TEXT_SECONDARY, on_click=open_settings, tooltip="تخصيص التنبيهات"),
+                        ft.IconButton(ft.Icons.SETTINGS_OUTLINED, icon_size=IconSize.HEADER, icon_color=Colors.TEXT_SECONDARY, on_click=open_settings, tooltip="تخصيص التنبيهات", visible=can_manage_settings),
                         ft.IconButton(ft.Icons.DONE_ALL_ROUNDED, icon_size=IconSize.HEADER, icon_color=Colors.TEXT_SECONDARY, on_click=mark_all, tooltip="تعليم الكل كمقروء"),
                         header_close_button(close),
                     ],
@@ -334,9 +394,9 @@ class NotificationCenter:
                 ),
                 ft.Container(width=44, height=5, bgcolor=Colors.BORDER_STRONG, border_radius=10),
                 ft.Row([filter_row, count_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                list_column,
+                panels,
             ],
-            spacing=14, tight=True,
+            spacing=14, tight=True, scroll=ft.ScrollMode.AUTO,
         )
         sheet.content = ft.Container(
             body,
@@ -391,31 +451,29 @@ class NotificationCenter:
         )
 
     # -- settings screen -----------------------------------------------------
-    def show_settings(self) -> None:
-        self._set_header("الإشعارات الذكية", "خصّص كل نوع تنبيه على حدة")
+    def show_settings(self, *, embedded: bool = False) -> ft.Control | None:
+        if not embedded:
+            self._set_header("الإشعارات والتنبيهات", "خصّص القواعد وقنوات التوصيل وساعات الهدوء")
         cfg = self.ctx.notifications.get_config()
         field_refs: dict[str, ft.Control] = {}
-
-        # Ask for Android 13+'s notification permission right here, not at
-        # app launch -- a person opening notification settings has already
-        # signaled they want alerts, so the system prompt has context instead
-        # of appearing out of nowhere on first open.
-        if self.native_files:
-            self.page.run_task(self.native_files.request_notification_permission)
 
         # (seconds, label) -- "فورًا" keeps the original immediate check (app
         # stays open, only proves the notification channel itself works);
         # the rest register a one-off delayed test so the admin can close
         # the app and confirm delivery actually happens while it's not
-        # running, which is what closed-app alerts depend on.
-        _TEST_DELAY_OPTIONS = [
-            ("0", "فورًا (والتطبيق مفتوح)"),
-            ("30", "بعد 30 ثانية"),
-            ("60", "بعد دقيقة واحدة"),
-            ("300", "بعد 5 دقائق"),
-        ]
+        # running, which is what closed-app alerts depend on. Closed-app
+        # delivery is Android-only (WorkManager); Windows has no desktop
+        # equivalent, so there the delayed options would be a lie.
+        background_ok = feature_status("background_notifications") == "native"
+        _TEST_DELAY_OPTIONS = [("0", "فورًا (والتطبيق مفتوح)")]
+        if background_ok:
+            _TEST_DELAY_OPTIONS += [
+                ("30", "بعد 30 ثانية"),
+                ("60", "بعد دقيقة واحدة"),
+                ("300", "بعد 5 دقائق"),
+            ]
         test_delay_dropdown = ft.Dropdown(
-            width=190, value="30", dense=True, border_radius=Radius.SM,
+            width=190, value="30" if background_ok else "0", dense=True, border_radius=Radius.SM,
             filled=True, bgcolor=Colors.BACKGROUND_ALT, border_color=Colors.BORDER,
             content_padding=ft.padding.symmetric(horizontal=10, vertical=8),
             options=[ft.dropdown.Option(key=v, text=t) for v, t in _TEST_DELAY_OPTIONS],
@@ -423,22 +481,30 @@ class NotificationCenter:
 
         def send_test_notification(_=None):
             if not self.native_files:
-                # Desktop/dev preview -- there's no Android notification
-                # panel to land in, so say so plainly instead of pretending
-                # it worked.
-                self.notify("الإشعارات الفعلية تعمل على أندرويد فقط")
+                # No bridge at all in this build -- say so plainly instead
+                # of pretending it worked.
+                self.notify("جسر الإشعارات غير متاح في هذه النسخة")
                 return
 
             delay_seconds = int(test_delay_dropdown.value or "0")
 
             async def _run():
                 try:
+                    if background_ok:
+                        await self.native_files.request_notification_permission()
                     if delay_seconds <= 0:
                         ok = await self.native_files.send_test_notification(
                             title="إشعار اختبار",
                             body="وصل هذا الإشعار بنجاح -- نظام التنبيهات يعمل.",
                         )
-                        self.notify("تم إرسال إشعار الاختبار -- تحقق من لوحة الإشعارات" if ok else "تعذر إرسال إشعار الاختبار")
+                        if ok:
+                            self.notify(
+                                "تم إرسال إشعار الاختبار -- تحقق من لوحة الإشعارات"
+                                if background_ok else
+                                "تم إرسال إشعار الاختبار -- تحقق من إشعارات النظام"
+                            )
+                        else:
+                            self.notify("تعذر إرسال إشعار الاختبار -- قد تكون إشعارات النظام معطّلة لهذا التطبيق")
                     else:
                         ok = await self.native_files.schedule_test_notification(
                             delay_seconds=delay_seconds,
@@ -455,18 +521,25 @@ class NotificationCenter:
 
             self.page.run_task(_run)
 
+        test_controls = [ft.OutlinedButton("اختبار", icon=ft.Icons.SEND_OUTLINED, on_click=send_test_notification)]
+        if background_ok:
+            test_controls.insert(0, test_delay_dropdown)
         test_notification_card = ft.Container(
             ft.Column(
                 [
                     ft.Row(
                         [
                             ft.Container(ft.Icon(ft.Icons.NOTIFICATIONS_ACTIVE_OUTLINED, size=18, color=Colors.PRIMARY), width=36, height=36, alignment=ft.alignment.center, bgcolor=Colors.PRIMARY_BG, border_radius=Radius.MD),
-                            ft.Column([ft.Text("تجربة الإشعارات", size=14, weight=ft.FontWeight.BOLD), ft.Text("اختر مدة، ثم أغلق التطبيق قبل انتهائها للتأكد من وصول الإشعار وأنت خارج التطبيق", size=11, color=Colors.TEXT_SECONDARY)], spacing=1, expand=True),
+                            ft.Column([ft.Text("تجربة الإشعارات", size=14, weight=ft.FontWeight.BOLD), ft.Text(
+                                "اختر مدة، ثم أغلق التطبيق قبل انتهائها للتأكد من وصول الإشعار وأنت خارج التطبيق"
+                                if background_ok else
+                                "يعرض إشعارًا فوريًا من نظام التشغيل أثناء تشغيل التطبيق (الإشعارات أثناء الإغلاق متاحة على أندرويد فقط)",
+                                size=11, color=Colors.TEXT_SECONDARY)], spacing=1, expand=True),
                         ],
                         spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Row(
-                        [test_delay_dropdown, ft.OutlinedButton("اختبار", icon=ft.Icons.SEND_OUTLINED, on_click=send_test_notification)],
+                        test_controls,
                         spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                 ],
@@ -489,6 +562,21 @@ class NotificationCenter:
             rule = cfg.get(key, {})
             switch = ft.Switch(value=bool(rule.get("enabled", True)), active_color=Colors.PRIMARY)
             field_refs[f"{key}.enabled"] = switch
+            priority = ft.Dropdown(
+                width=118,
+                value=str(rule.get("priority", "warning")),
+                dense=True,
+                border_radius=Radius.SM,
+                filled=True,
+                bgcolor=Colors.BACKGROUND_ALT,
+                border_color=Colors.BORDER,
+                options=[
+                    ft.dropdown.Option(key="info", text="معلومة"),
+                    ft.dropdown.Option(key="warning", text="تحذير"),
+                    ft.dropdown.Option(key="urgent", text="عاجل"),
+                ],
+            )
+            field_refs[f"{key}.priority"] = priority
             return ft.Container(
                 ft.Column(
                     [
@@ -496,7 +584,7 @@ class NotificationCenter:
                             [
                                 ft.Container(ft.Icon(icon, size=18, color=Colors.PRIMARY), width=36, height=36, alignment=ft.alignment.center, bgcolor=Colors.PRIMARY_BG, border_radius=Radius.MD),
                                 ft.Column([ft.Text(title, size=14, weight=ft.FontWeight.BOLD), ft.Text(description, size=11, color=Colors.TEXT_SECONDARY)], spacing=1, expand=True),
-                                switch,
+                                ft.Column([priority, switch], spacing=2, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
                             ],
                             spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
@@ -568,6 +656,35 @@ class NotificationCenter:
         )
 
         daily_hour_field = numeric_field("daily_check_hour", cfg.get("daily_check_hour", 9), suffix="س", width=70)
+        repeat_after_field = numeric_field(
+            "repeat_after_days",
+            cfg.get("repeat_after_days", 1),
+            suffix="يوم",
+            width=80,
+        )
+        repeat_after_card = ft.Container(
+            ft.Row(
+                [
+                    ft.Container(ft.Icon(ft.Icons.SNOOZE_OUTLINED, size=18, color=Colors.PRIMARY), width=36, height=36, alignment=ft.alignment.center, bgcolor=Colors.PRIMARY_BG, border_radius=Radius.MD),
+                    ft.Column(
+                        [
+                            ft.Text("تهدئة تكرار التنبيه", size=14, weight=ft.FontWeight.BOLD),
+                            ft.Text("أعد تذكيرك بالحالة المستمرة بعد هذه المدة، من يوم إلى 30 يومًا.", size=11, color=Colors.TEXT_SECONDARY),
+                        ],
+                        spacing=1,
+                        expand=True,
+                    ),
+                    repeat_after_field,
+                ],
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=14,
+            bgcolor=Colors.WHITE,
+            border=ft.border.all(1, Colors.BORDER),
+            border_radius=Radius.LG,
+            shadow=Shadow.SM,
+        )
         daily_hour_card = ft.Container(
             ft.Row(
                 [
@@ -750,21 +867,176 @@ class NotificationCenter:
             padding=14, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=Radius.LG, shadow=Shadow.SM,
         )
 
-        cards = [
+        internal_cards = [
             rule_card("receivables", *_RULE_META[0][1:], receivables_extra),
             rule_card("low_stock", *_RULE_META[1][1:], low_stock_extra),
             rule_card("backup", *_RULE_META[2][1:], backup_extra),
             rule_card("license", *_RULE_META[3][1:], license_extra),
             rule_card("insights", *_RULE_META[4][1:], insights_extra),
             quiet_card,
-            daily_hour_card,
+        ]
+        if background_ok:
+            # Only the Android WorkManager check anchors its first run to
+            # this hour; the Windows open-app refresh is a fixed 5-minute
+            # loop, so showing the field there would imply an effect it
+            # does not have. The value is still loaded/saved untouched.
+            internal_cards.append(daily_hour_card)
+
+        def settings_section(title: str, icon: str) -> ft.Control:
+            return ft.Row(
+                [
+                    ft.Container(
+                        ft.Icon(icon, size=17, color=Colors.PRIMARY),
+                        width=34,
+                        height=34,
+                        alignment=ft.alignment.center,
+                        bgcolor=Colors.PRIMARY_BG,
+                        border_radius=Radius.MD,
+                    ),
+                    ft.Text(title, size=15, weight=ft.FontWeight.BOLD),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
+
+        def card_grid(items: list[ft.Control], *, columns: int = 6) -> ft.ResponsiveRow:
+            return ft.ResponsiveRow(
+                [
+                    ft.Container(card, col={"xs": 12, "md": columns})
+                    for card in items
+                ],
+                spacing=12,
+                run_spacing=12,
+                rtl=True,
+            )
+
+        settings_cards: list[ft.Control] = [
+            ft.Text(
+                "كل تنبيه يعتمد على بياناتك الحالية مباشرة (الفواتير، المخزون، الترخيص). "
+                "الإرسال الخارجي اختياري ولا يتصل بالإنترنت إلا عند تفعيله.",
+                size=11,
+                color=Colors.TEXT_SECONDARY,
+            ),
+        ]
+
+        def rule_summary_rows() -> list[dict]:
+            history = self.ctx.notifications.history(limit=100)
+            labels = {"info": "معلومة", "warning": "تحذير", "urgent": "عاجل"}
+            rows = []
+            for key, title, _description, _icon in _RULE_META:
+                matching = [
+                    record for record in history
+                    if record.get("rule_key") == key or (
+                        key == "receivables" and str(record.get("rule_key") or "").startswith("receivables_")
+                    )
+                ]
+                rule = cfg.get(key, {})
+                rows.append({
+                    "rule_label": title,
+                    "enabled_label": "مفعّل" if rule.get("enabled", True) else "متوقف",
+                    "priority_label": labels.get(str(rule.get("priority", "warning")), "تحذير"),
+                    "last_triggered": str(matching[0].get("created_at") or "—") if matching else "—",
+                })
+            return rows
+
+        rule_summary_grid = DataGrid(
+            columns=[
+                GridColumn("rule_label", "قاعدة التنبيه"),
+                GridColumn("enabled_label", "الحالة", width=90, align="center", kind="badge"),
+                GridColumn("priority_label", "الأهمية", width=100, align="center", kind="badge"),
+                GridColumn("last_triggered", "آخر ظهور", width=170, align="center"),
+            ],
+            rows=rule_summary_rows(),
+            viewport_height=210,
+            boxed=True,
+            center_cells=True,
+            empty_text="لا توجد قواعد تنبيه",
+            on_sort=lambda key, direction: rule_summary_grid.set_rows(
+                sorted(
+                    rule_summary_rows(),
+                    key=lambda row: str(row.get(key) or "").casefold(),
+                    reverse=direction == "desc",
+                )
+            ) if key else None,
+        )
+        settings_cards.extend([
+            ft.Text("ملخص القواعد", size=13, weight=ft.FontWeight.W_600),
+            rule_summary_grid,
+            settings_section("قواعد التنبيه الداخلي", ft.Icons.NOTIFICATIONS_ACTIVE_OUTLINED),
+            card_grid(internal_cards),
+            repeat_after_card,
+            settings_section("قنوات الإرسال الخارجية", ft.Icons.CLOUD_OUTLINED),
             ext_header,
-            telegram_card,
-            email_card,
-            webhook_card,
+            card_grid([telegram_card, email_card, webhook_card]),
             routing_card,
             test_notification_card,
-        ]
+        ])
+
+        def notification_rows() -> list[dict]:
+            labels = {key: title for key, title, *_ in _RULE_META}
+            return [
+                {
+                    **row,
+                    "rule_label": labels.get(row.get("rule_key"), str(row.get("rule_key") or "—")),
+                    "read_label": "مقروء" if row.get("read_at") else "جديد",
+                }
+                for row in self.ctx.notifications.history(limit=30)
+            ]
+
+        notification_grid = DataGrid(
+            columns=[
+                GridColumn("created_at", "الوقت", width=155, align="center"),
+                GridColumn("rule_label", "القاعدة", width=130),
+                GridColumn("title", "التنبيه"),
+                GridColumn("severity", "الأهمية", width=90, align="center", kind="badge"),
+                GridColumn("read_label", "الحالة", width=90, align="center", kind="badge"),
+            ],
+            rows=notification_rows(),
+            viewport_height=250,
+            boxed=True,
+            center_cells=True,
+            empty_text="لا توجد تنبيهات مسجلة",
+            formatter=lambda col, value, row: (
+                {"urgent": "عاجل", "warning": "تحذير", "info": "معلومة"}.get(str(value), str(value))
+                if col.key == "severity"
+                else str(value or "—")
+            ),
+        )
+
+        delivery_labels = {"telegram": "تيليغرام", "email": "البريد", "webhook": "Webhook"}
+        delivery_grid = DataGrid(
+            columns=[
+                GridColumn("created_at", "الوقت", width=155, align="center"),
+                GridColumn("channel_label", "القناة", width=110),
+                GridColumn("title", "التنبيه"),
+                GridColumn("status_label", "النتيجة", width=90, align="center", kind="badge"),
+                GridColumn("attempts", "المحاولات", width=90, align="center", kind="number"),
+            ],
+            rows=[
+                {
+                    **row,
+                    "channel_label": delivery_labels.get(row.get("channel"), str(row.get("channel") or "—")),
+                    "status_label": "تم الإرسال" if row.get("status") == "sent" else "فشل",
+                }
+                for row in self.ctx.external_notifications.delivery_log(limit=30)
+            ],
+            viewport_height=220,
+            boxed=True,
+            center_cells=True,
+            empty_text="لا توجد عمليات إرسال خارجية مسجلة",
+        )
+
+        def refresh_history(_=None):
+            rule_summary_grid.set_rows(rule_summary_rows())
+            notification_grid.set_rows(notification_rows())
+            delivery_grid.set_rows([
+                {
+                    **row,
+                    "channel_label": delivery_labels.get(row.get("channel"), str(row.get("channel") or "—")),
+                    "status_label": "تم الإرسال" if row.get("status") == "sent" else "فشل",
+                }
+                for row in self.ctx.external_notifications.delivery_log(limit=30)
+            ])
 
         def _int(key: str, fallback: int) -> int:
             try:
@@ -775,20 +1047,26 @@ class NotificationCenter:
         def save(_=None):
             new_cfg = self.ctx.notifications.get_config()
             new_cfg["receivables"]["enabled"] = field_refs["receivables.enabled"].value
+            new_cfg["receivables"]["priority"] = field_refs["receivables.priority"].value
             new_cfg["receivables"]["remind_before_days"] = _int("receivables.remind_before_days", new_cfg["receivables"]["remind_before_days"])
             new_cfg["receivables"]["overdue_after_days"] = _int("receivables.overdue_after_days", new_cfg["receivables"]["overdue_after_days"])
             new_cfg["low_stock"]["enabled"] = field_refs["low_stock.enabled"].value
+            new_cfg["low_stock"]["priority"] = field_refs["low_stock.priority"].value
             new_cfg["low_stock"]["default_threshold"] = _int("low_stock.default_threshold", new_cfg["low_stock"]["default_threshold"])
             new_cfg["backup"]["enabled"] = field_refs["backup.enabled"].value
+            new_cfg["backup"]["priority"] = field_refs["backup.priority"].value
             new_cfg["backup"]["remind_after_days"] = _int("backup.remind_after_days", new_cfg["backup"]["remind_after_days"])
             new_cfg["license"]["enabled"] = field_refs["license.enabled"].value
+            new_cfg["license"]["priority"] = field_refs["license.priority"].value
             new_cfg["license"]["remind_before_days"] = _int("license.remind_before_days", new_cfg["license"]["remind_before_days"])
             new_cfg["insights"]["enabled"] = field_refs["insights.enabled"].value
+            new_cfg["insights"]["priority"] = field_refs["insights.priority"].value
             new_cfg["insights"]["drop_percent"] = _int("insights.drop_percent", new_cfg["insights"]["drop_percent"])
             new_cfg["quiet_hours"]["enabled"] = field_refs["quiet_hours.enabled"].value
             new_cfg["quiet_hours"]["start_hour"] = _int("quiet_hours.start_hour", new_cfg["quiet_hours"]["start_hour"])
             new_cfg["quiet_hours"]["end_hour"] = _int("quiet_hours.end_hour", new_cfg["quiet_hours"]["end_hour"])
             new_cfg["daily_check_hour"] = max(0, min(23, _int("daily_check_hour", new_cfg.get("daily_check_hour", 9))))
+            new_cfg["repeat_after_days"] = max(1, min(30, _int("repeat_after_days", 1)))
             self.ctx.notifications.save_config(new_cfg)
             ext_new = self.ctx.external_notifications.get_config()
             ext_new["channels"]["telegram"]["enabled"] = ext_channel_switches["telegram"].value
@@ -814,18 +1092,49 @@ class NotificationCenter:
             self._sync_background_notifications()
             self.notify("تم حفظ إعدادات الإشعارات")
 
-        self.content.content = ft.Column(
+        history_card = ft.Container(
+            ft.Column(
+                [
+                    # Plain Row (NOT wrap): a wrapping Row cannot host the
+                    # expand title below -- Flutter paints a blank grey box.
+                    ft.Row(
+                        [
+                            ft.Text("سجل التنبيهات والتوصيل", size=15, weight=ft.FontWeight.BOLD, expand=True),
+                            ft.OutlinedButton("تحديث السجل", icon=ft.Icons.REFRESH, on_click=refresh_history),
+                        ],
+                    ),
+                    ft.Text("يعرض التنبيهات الداخلية ومحاولات الإرسال الخارجي دون إظهار بيانات الاعتماد أو تفاصيل الأخطاء الحساسة.", size=11, color=Colors.TEXT_SECONDARY),
+                    ft.Text("التنبيهات", size=13, weight=ft.FontWeight.W_600),
+                    notification_grid,
+                    ft.Text("الإرسال الخارجي", size=13, weight=ft.FontWeight.W_600),
+                    delivery_grid,
+                ],
+                spacing=10,
+            ),
+            padding=14,
+            bgcolor=Colors.WHITE,
+            border=ft.border.all(1, Colors.BORDER),
+            border_radius=Radius.LG,
+            shadow=Shadow.SM,
+        )
+        settings_cards.append(history_card)
+        settings_view = ft.Column(
             [
-                ft.Text(
-                    "كل تنبيه يعتمد على بياناتك الحالية مباشرة (الفواتير، المخزون، الترخيص). الإرسال الخارجي (تيليغرام/بريد/Webhook) اختياري ويتصل بالإنترنت فقط عند تفعيله.",
-                    size=11, color=Colors.TEXT_SECONDARY,
-                ),
-                *cards,
+                *settings_cards,
                 ft.FilledButton("حفظ الإعدادات", icon=ft.Icons.SAVE_OUTLINED, on_click=save),
             ],
-            spacing=12, scroll=ft.ScrollMode.AUTO, expand=True,
+            spacing=12,
+        )
+        if embedded:
+            return settings_view
+        self.content.content = ft.Column(
+            [settings_view],
+            spacing=12,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
         )
         self.content.update()
+        return None
 
 
 __all__ = ["NotificationCenter"]

@@ -6,6 +6,8 @@ writable. Private per-app DBs are promoted into the shared folder once.
 
 from __future__ import annotations
 
+from nano_offline.core.paths import apply_shared_data_dir
+
 import asyncio
 import os
 import shutil

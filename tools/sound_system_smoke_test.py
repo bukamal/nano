@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,8 +8,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from nano_offline.app_context import AppContext
 from nano_offline.core import sound_settings
+from nano_offline.core.fsutil import tempdir
 
-with tempfile.TemporaryDirectory(prefix="nano-sound-") as td:
+with tempdir(prefix="nano-sound-") as td:
     ctx = AppContext.create(Path(td) / "nano.db")
     settings = ctx.settings
 
@@ -29,6 +29,9 @@ with tempfile.TemporaryDirectory(prefix="nano-sound-") as td:
     assert sound_settings.kind_enabled(settings, "login") is True
     assert sound_settings.kind_enabled(settings, "notify") is True
     assert sound_settings.kind_enabled(settings, "barcode_error") is True
+    assert sound_settings.kind_enabled(settings, "line_add") is True
+    assert sound_settings.kind_enabled(settings, "pick") is True
+    assert sound_settings.kind_enabled(settings, "cell") is True
     # An unknown kind is never enabled -- fails closed, not open.
     assert sound_settings.kind_enabled(settings, "bogus") is False
 
@@ -65,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="nano-sound-") as td:
     sounds_dir = ROOT / "src" / "assets" / "sounds"
     for name in (
         "success.wav", "error.wav", "warning.wav", "info.wav", "scan.wav", "save.wav", "delete.wav",
-        "login.wav", "notify.wav", "barcode_error.wav",
+        "login.wav", "notify.wav", "barcode_error.wav", "cell.wav", "line_add.wav", "pick.wav",
     ):
         path = sounds_dir / name
         assert path.is_file(), f"missing sound asset: {path}"
@@ -87,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix="nano-sound-") as td:
         print(f"sound_system_smoke_test: skipped core/sound.py import check ({exc})")
     else:
         assert sound_engine._SOUND_KINDS == frozenset(
-            {"success", "error", "warning", "info", "scan", "save", "delete", "login", "notify", "barcode_error"}
+            {"success", "error", "warning", "info", "scan", "save", "delete", "login", "notify", "barcode_error", "line_add", "pick", "cell"}
         )
         # attach_context()'s signature changed when sound playback moved off
         # flet-audio onto the native AudioPool bridge (see sound.py's module
@@ -117,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="nano-sound-") as td:
     )
     assert sound_pool_dart.is_file(), f"missing native sound bridge: {sound_pool_dart}"
     dart_source = sound_pool_dart.read_text(encoding="utf-8")
-    for kind in ("success", "error", "warning", "info", "scan", "save", "delete", "login", "notify", "barcode_error"):
+    for kind in ("success", "error", "warning", "info", "scan", "save", "delete", "login", "notify", "barcode_error", "cell", "line_add", "pick"):
         expected_entry = f"'{kind}': 'packages/flet_native_files/assets/sounds/{kind}.wav'"
         assert expected_entry in dart_source, (
             f"sound_pool.dart is missing or has changed the mapping for {kind!r} "
@@ -136,7 +139,7 @@ with tempfile.TemporaryDirectory(prefix="nano-sound-") as td:
     )
     for name in (
         "success.wav", "error.wav", "warning.wav", "info.wav", "scan.wav", "save.wav", "delete.wav",
-        "login.wav", "notify.wav", "barcode_error.wav",
+        "login.wav", "notify.wav", "barcode_error.wav", "cell.wav", "line_add.wav", "pick.wav",
     ):
         path = flutter_sounds_dir / name
         assert path.is_file(), f"missing bundled Flutter sound asset: {path}"

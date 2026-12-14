@@ -20,6 +20,15 @@ _INTERACTIVE_TIMEOUT = 600.0  # 10 minutes -- effectively "wait for the user"
 # rest of app startup for 10 minutes like a stuck file dialog might.
 _QUICK_TIMEOUT = 15.0
 
+#: Sentinel returned by ``create_pdf`` on platforms whose ``printing`` plugin
+#: never implemented ``convertHtml`` (Windows/Linux). Those builds cannot turn
+#: the document HTML into PDF bytes at all, so the bridge instead writes the
+#: document to a temp `.html` file and opens it in the default browser, where
+#: the user prints it or uses the browser's "Save as PDF". ``share_pdf``
+#: recognises this and reports success without trying to share a path that
+#: does not exist.
+PDF_OPENED_IN_BROWSER = "browser"
+
 
 class NativeFiles(Control):
     """Non-visual bridge for Android/iOS file picker, share sheet and printing.
@@ -62,6 +71,39 @@ class NativeFiles(Control):
         except Exception as exc:
             raise RuntimeError("تعذر قراءة نتيجة اختيار الملف") from exc
 
+    async def save_file(
+        self,
+        path: str,
+        *,
+        filename: str = "",
+        dialog_title: str = "حفظ الملف",
+        initial_directory: str = "",
+    ) -> dict | None:
+        """Ask the OS to save an existing local ``path`` where the user chooses.
+
+        Returns ``{"path": ..., "name": ...}`` or ``None`` when cancelled.
+        """
+        raw = await self.invoke_method_async(
+            "save_file",
+            {
+                "path": str(path),
+                "filename": filename,
+                "dialog_title": dialog_title,
+                "initial_directory": initial_directory,
+            },
+            wait_for_result=True,
+            wait_timeout=_INTERACTIVE_TIMEOUT,
+        )
+        if not raw or raw == "cancelled":
+            return None
+        if str(raw).startswith("error:"):
+            raise RuntimeError(str(raw)[6:])
+        try:
+            value = json.loads(str(raw))
+            return dict(value) if value else None
+        except Exception as exc:
+            raise RuntimeError("تعذر قراءة نتيجة حفظ الملف") from exc
+
     async def share_file(
         self,
         path: str,
@@ -80,22 +122,96 @@ class NativeFiles(Control):
             raise RuntimeError(str(raw)[6:])
         return raw == "ok"
 
-    async def print_html(self, html: str, *, name: str = "nano-report") -> bool:
+    async def print_html(
+        self,
+        html: str,
+        *,
+        name: str = "nano-report",
+        paper_layout: str = "sheet",
+        roll_width_mm: int = 80,
+        direct: bool = True,
+        printer_name: str | None = None,
+    ) -> bool:
+        """Print an HTML document through the native bridge.
+
+        ``direct=True`` bypasses the print dialog on Windows: the document is
+        rendered to PDF with headless Edge/Chrome and sent to the printer
+        (``printer_name`` when given, else the default). This is the default so
+        every "print" action (invoice/report/voucher/label/statement dialogs'
+        continue button, the printer test, POS F12) prints silently;
+        ``create_pdf``/preview keep their own path. Other platforms keep their
+        normal print UI.
+        """
+        payload = {
+            "html": html,
+            "name": name,
+            "paper_layout": paper_layout,
+            "roll_width_mm": int(roll_width_mm),
+            "direct": "1" if direct else "0",
+        }
+        if printer_name:
+            payload["printer_name"] = str(printer_name)
         raw = await self.invoke_method_async(
-            "print_html", {"html": html, "name": name}, wait_for_result=True, wait_timeout=_INTERACTIVE_TIMEOUT
+            "print_html",
+            payload,
+            wait_for_result=True,
+            wait_timeout=_INTERACTIVE_TIMEOUT,
         )
         if str(raw).startswith("error:"):
             raise RuntimeError(str(raw)[6:])
         return raw == "ok"
 
-    async def create_pdf(self, html: str, *, filename: str = "nano-report.pdf") -> str:
+    async def list_printers(self) -> list[str]:
+        """Names of printers available to this platform (Windows/macOS/Linux)."""
+        import json
+
+        raw = await self.invoke_method_async(
+            "list_printers",
+            {},
+            wait_for_result=True,
+            wait_timeout=_INTERACTIVE_TIMEOUT,
+        )
+        text = str(raw or "")
+        if text.startswith("error:"):
+            raise RuntimeError(text[6:])
+        try:
+            names = json.loads(text) if text else []
+        except Exception:
+            names = []
+        return [str(n) for n in names if str(n).strip()]
+
+    async def create_pdf(
+        self,
+        html: str,
+        *,
+        filename: str = "nano-report.pdf",
+        paper_layout: str = "sheet",
+        roll_width_mm: int = 80,
+    ) -> str:
+        """Render ``html`` to a real PDF and return its path.
+
+        On Windows/Linux the ``printing`` plugin has no native HTML->PDF
+        conversion, so the bridge opens the document in the default browser
+        instead and this returns :data:`PDF_OPENED_IN_BROWSER` (never a path
+        in that case).
+        """
         if not filename.lower().endswith(".pdf"):
             filename += ".pdf"
-        raw = await self.invoke_method_async("create_pdf", {"html": html, "filename": filename},
-            wait_for_result=True, wait_timeout=_INTERACTIVE_TIMEOUT,
+        raw = await self.invoke_method_async(
+            "create_pdf",
+            {
+                "html": html,
+                "filename": filename,
+                "paper_layout": paper_layout,
+                "roll_width_mm": int(roll_width_mm),
+            },
+            wait_for_result=True,
+            wait_timeout=_INTERACTIVE_TIMEOUT,
         )
         if str(raw).startswith("error:"):
             raise RuntimeError(str(raw)[6:])
+        if str(raw).strip() == PDF_OPENED_IN_BROWSER:
+            return PDF_OPENED_IN_BROWSER
         path = str(raw or "").strip()
         if not path:
             raise RuntimeError("تعذر إنشاء ملف PDF")
@@ -197,23 +313,50 @@ class NativeFiles(Control):
         )
         return raw == "ok"
 
+    async def show_system_notification(
+        self,
+        *,
+        title: str = "",
+        body: str = "",
+    ) -> bool:
+        """Post one real OS-level notification on desktop (Windows/Linux/macOS).
+
+        Used by the app's smart-alert engine while Nano is open (see the
+        system hook wired in main.py) and by the settings-screen test button.
+        On Android/iOS this returns False -- those platforms use
+        flutter_local_notifications instead. Returns False rather than
+        raising when the desktop notifier cannot be initialised (e.g. no
+        Start Menu access on Windows), so callers can report a truthful
+        failure without treating it as a crash.
+        """
+        raw = await self.invoke_method_async(
+            "show_system_notification",
+            {"title": title, "body": body},
+            wait_for_result=True,
+            wait_timeout=_QUICK_TIMEOUT,
+        )
+        if str(raw).startswith("error:"):
+            return False
+        return raw == "ok"
+
     async def send_test_notification(
         self,
         *,
         title: str = "",
         body: str = "",
     ) -> bool:
-        """Fire one real Android notification right now, through the same
-        channel the closed-app background check uses.
+        """Fire one real system notification right now, through the same
+        channel real alerts use (Android notification channel or desktop
+        local_notifier).
 
         Purely a "does the pipe work" check -- unlike schedule_notifications,
         nothing here touches WorkManager or the on-disk database, so it's
-        safe to call directly from a settings-screen button. No-op (returns
-        True) on iOS/desktop/web, same as the rest of this bridge.
+        safe to call directly from a settings-screen button. Returns False
+        on iOS, which has no notification bridge in this extension.
 
         Fires while the app is still open/foregrounded -- it does not prove
         anything about delivery once the app is closed. For that, use
-        :meth:`schedule_test_notification` instead.
+        :meth:`schedule_test_notification` on Android instead.
         """
         raw = await self.invoke_method_async(
             "send_test_notification",
@@ -242,8 +385,10 @@ class NativeFiles(Control):
 
         Only registers the task -- this call returns immediately once
         WorkManager has accepted the schedule; it does not wait for the
-        notification to actually fire. No-op (returns True) on iOS/
-        desktop/web, same as the rest of this bridge.
+        notification to actually fire. Returns False on iOS/desktop/web,
+        where WorkManager (and therefore closed-app delivery) does not
+        exist; the settings screen only offers this option where it can
+        actually work.
         """
         raw = await self.invoke_method_async(
             "schedule_test_notification",
@@ -342,12 +487,32 @@ class NativeFiles(Control):
         except (TypeError, ValueError) as exc:
             return {"bridge_error": f"malformed response: {exc!r} raw={raw!r}"}
 
-    async def share_pdf(self, html: str, *, filename: str = "nano-report.pdf") -> bool:
+    async def share_pdf(
+        self,
+        html: str,
+        *,
+        filename: str = "nano-report.pdf",
+        paper_layout: str = "sheet",
+        roll_width_mm: int = 80,
+    ) -> bool:
         """Create a real PDF file, then share it through share_file/shareXFiles.
 
         Backups and PDFs therefore use the same Android share-sheet code path.
+
+        On Windows/Linux there is no native HTML->PDF conversion, so the
+        document is opened in the default browser instead (see
+        :data:`PDF_OPENED_IN_BROWSER`). That still counts as delivered -- the
+        document is on screen for the user to print/save -- so this returns
+        True rather than letting the caller report a failed/dismissed share.
         """
-        path = await self.create_pdf(html, filename=filename)
+        path = await self.create_pdf(
+            html,
+            filename=filename,
+            paper_layout=paper_layout,
+            roll_width_mm=roll_width_mm,
+        )
+        if path == PDF_OPENED_IN_BROWSER:
+            return True
         return await self.share_file(
             path,
             mime_type="application/pdf",

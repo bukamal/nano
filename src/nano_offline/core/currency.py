@@ -19,12 +19,17 @@ and takes effect immediately everywhere.
 
 When the display currency is SYP, amounts are multiplied by the exchange
 rate exactly as before. When it is USD, the display currency *is* the
-stored currency, so conversion is the identity (rate=1) -- what you see is
-exactly what is stored, just formatted with 2 decimal places instead of 0
-(cents matter for dollars; they never did for pounds).
+stored currency, so conversion is the identity (rate=1). Formatting is
+value-aware: whole SYP figures stay clean ("13,500") while a small rate
+that produces fractional pounds ("0.35") keeps the meaningful decimals
+instead of rounding to zero. USD always shows two decimals.
 """
 
 from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal
+
+from nano_offline.core import precision_settings
 
 STORED_CURRENCY_CODE = "USD"
 DISPLAY_CURRENCY_CODE = "SYP"  # kept for backward compatibility; prefer get_display_currency()
@@ -41,7 +46,11 @@ _DEFAULT_SYMBOL_BY_CURRENCY = {
     DISPLAY_CURRENCY_USD: DEFAULT_USD_DISPLAY_SYMBOL,
 }
 _DEFAULT_DECIMALS_BY_CURRENCY = {
-    DISPLAY_CURRENCY_SYP: 0,
+    # Arithmetic/rounding keeps cents for SYP too; the display helpers below
+    # still trim trailing zeros so a whole-pound figure reads "13,500", not
+    # "13,500.00". This matters when the configured rate makes prices
+    # fractional (e.g. rate 1.5 -> a 0.35 ل.س price must not round to 0).
+    DISPLAY_CURRENCY_SYP: 2,
     DISPLAY_CURRENCY_USD: 2,
 }
 
@@ -97,8 +106,272 @@ def get_effective_rate(settings) -> float:
     return get_exchange_rate(settings)
 
 
+# --------------------------------------------------------------------------- #
+# Single-source-of-truth writers + change notification
+# --------------------------------------------------------------------------- #
+#: Listeners called with no arguments whenever the display currency or the
+#: exchange rate changes. Surfaces (status bar, home board, grids) subscribe so
+#: every place that shows money stays in step without each re-reading settings
+#: at a different time.
+_change_listeners = []
+
+
+def on_change(listener) -> None:
+    if listener not in _change_listeners:
+        _change_listeners.append(listener)
+
+
+def off_change(listener) -> None:
+    try:
+        _change_listeners.remove(listener)
+    except ValueError:
+        pass
+
+
+def _notify_change() -> None:
+    for listener in list(_change_listeners):
+        try:
+            listener()
+        except Exception:
+            pass
+
+
+def set_display_currency(settings, code: str) -> str:
+    """Persist the display currency and notify every subscriber."""
+    normalized = str(code or "").strip().upper()
+    if normalized not in SUPPORTED_DISPLAY_CURRENCIES:
+        normalized = DEFAULT_DISPLAY_CURRENCY
+    if settings is not None:
+        settings.set(DISPLAY_CURRENCY_KEY, normalized)
+    _notify_change()
+    return normalized
+
+
+def set_exchange_rate(settings, rate) -> float:
+    """Persist the SYP-per-USD rate and notify every subscriber."""
+    try:
+        value = float(rate or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value <= 0:
+        raise ValueError("سعر الصرف يجب أن يكون رقمًا أكبر من صفر")
+    if settings is not None:
+        settings.set(EXCHANGE_RATE_KEY, str(value))
+    _notify_change()
+    return value
+
+
+def invoice_settings(invoice: dict | None, settings=None):
+    """Return a settings view pinned to an invoice's currency snapshot.
+
+    Invoice rows store the exchange rate and display symbol that were in
+    effect when they were created (``invoice_exchange_rate`` /
+    ``invoice_currency_code`` / ``invoice_currency_symbol``). Payment and
+    detail screens for that invoice must keep using those values -- not
+    today's display currency -- otherwise switching the display currency
+    later would make a historical SYP invoice show a dollar-sized amount
+    in its payment field.
+
+    Falls back to ``settings`` for invoices created before the snapshot
+    columns existed (or with an invalid/zero rate).
+    """
+    if not invoice:
+        return settings
+    try:
+        rate = float(invoice.get("invoice_exchange_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    code = str(invoice.get("invoice_currency_code") or "").strip().upper()
+    if rate <= 0 or code not in SUPPORTED_DISPLAY_CURRENCIES:
+        return settings
+    symbol = str(invoice.get("invoice_currency_symbol") or "").strip()
+    if not symbol:
+        symbol = _DEFAULT_SYMBOL_BY_CURRENCY[code]
+    return {
+        DISPLAY_CURRENCY_KEY: code,
+        EXCHANGE_RATE_KEY: str(rate),
+        DISPLAY_SYMBOL_KEY: symbol if code == DISPLAY_CURRENCY_SYP else DEFAULT_DISPLAY_SYMBOL,
+        USD_DISPLAY_SYMBOL_KEY: symbol if code == DISPLAY_CURRENCY_USD else DEFAULT_USD_DISPLAY_SYMBOL,
+    }
+
+
+def invoice_view_settings(invoice: dict | None, settings=None):
+    """Viewing settings for an invoice: the CURRENT display currency, but the
+    invoice's HISTORICAL rate.
+
+    The display-currency switch (USD/SYP) is a viewing preference and must
+    apply to the sales/purchases tables, detail sheet and payment dialog. The
+    invoice's own ``invoice_exchange_rate`` is still used when converting to
+    SYP, so its value never reprices when today's rate changes. Printing keeps
+    using :func:`invoice_settings` (the issuance currency).
+    """
+    if not invoice:
+        return settings
+    try:
+        rate = float(invoice.get("invoice_exchange_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    if rate <= 0:
+        return settings
+    code = get_display_currency(settings)
+    symbol = _DEFAULT_SYMBOL_BY_CURRENCY[code]
+    return {
+        DISPLAY_CURRENCY_KEY: code,
+        EXCHANGE_RATE_KEY: str(rate),
+        DISPLAY_SYMBOL_KEY: symbol if code == DISPLAY_CURRENCY_SYP else DEFAULT_DISPLAY_SYMBOL,
+        USD_DISPLAY_SYMBOL_KEY: symbol if code == DISPLAY_CURRENCY_USD else DEFAULT_USD_DISPLAY_SYMBOL,
+    }
+
+
+def row_display_value(row: dict | None, amount_usd, settings=None) -> float:
+    """Convert a stored USD amount to the display currency using the row's own
+    historical rate (any of the snapshot keys a document/posting carries),
+    falling back to the current rate. 1.0 for USD display."""
+    value = float(amount_usd or 0)
+    if get_display_currency(settings) == DISPLAY_CURRENCY_USD:
+        return value
+    rate = 0.0
+    for key in (
+        "invoice_exchange_rate", "payment_exchange_rate", "expense_exchange_rate",
+        "opening_exchange_rate", "movement_exchange_rate", "display_rate",
+    ):
+        try:
+            r = float((row or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            r = 0.0
+        if r > 0:
+            rate = r
+            break
+    if rate <= 0:
+        rate = get_exchange_rate(settings)
+    return value * rate
+
+
+def opening_settings(row: dict | None, settings=None):
+    """Settings view pinned to a party/cashbox opening-balance rate snapshot.
+
+    Opening balances store the display rate/currency in effect when they were
+    set (``opening_exchange_rate`` / ``opening_currency_code``). Displaying them
+    through this view keeps their historical value instead of repricing them
+    when today's rate changes. Falls back to ``settings`` when there is no
+    snapshot (legacy rows) so behaviour is unchanged.
+    """
+    if not row:
+        return settings
+    try:
+        rate = float(row.get("opening_exchange_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    code = str(row.get("opening_currency_code") or "").strip().upper()
+    if rate <= 0 or code not in SUPPORTED_DISPLAY_CURRENCIES:
+        return settings
+    symbol = _DEFAULT_SYMBOL_BY_CURRENCY[code]
+    return {
+        DISPLAY_CURRENCY_KEY: code,
+        EXCHANGE_RATE_KEY: str(rate),
+        DISPLAY_SYMBOL_KEY: symbol if code == DISPLAY_CURRENCY_SYP else DEFAULT_DISPLAY_SYMBOL,
+        USD_DISPLAY_SYMBOL_KEY: symbol if code == DISPLAY_CURRENCY_USD else DEFAULT_USD_DISPLAY_SYMBOL,
+    }
+
+
 def _default_decimals(settings) -> int:
-    return _DEFAULT_DECIMALS_BY_CURRENCY.get(get_display_currency(settings), 0)
+    return _DEFAULT_DECIMALS_BY_CURRENCY.get(get_display_currency(settings), 2)
+
+
+def _auto_decimals(code: str, value: float) -> int:
+    """Decimals for an *auto* setting, based on the value actually shown.
+
+    USD always shows cents. SYP usually shows whole pounds, but when the
+    current rate makes a figure fractional (very common once the rate is a
+    small number like 1.5) it must keep the meaningful decimals instead of
+    rounding 0.35 down to 0.
+    """
+    if str(code or "").upper() == DISPLAY_CURRENCY_USD:
+        return 2
+    amount = abs(float(value or 0))
+    if abs(amount - round(amount)) < 1e-9:
+        return 0
+    return 2 if amount >= 0.01 else 4
+
+
+def _trim_trailing_zeros(text: str) -> str:
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _round_half_up(value: float | int | None, decimals: int) -> Decimal:
+    """Round a display amount half-up, the way money is normally rounded.
+
+    ``f"{v:.2f}"`` uses binary floating point + round-half-even, so a stored
+    value that should read 5000.00 (e.g. 4999.995 after a USD<->SYP
+    round-trip) formats as "4999.99". Decimal half-up turns it back into
+    "5000.00" regardless of the underlying binary representation.
+    """
+    quantum = Decimal(1).scaleb(-int(decimals))
+    return Decimal(repr(float(value or 0))).quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def round_half_up(value: float | int | None, decimals: int) -> float:
+    """Half-up rounding to ``decimals`` places, as a float.
+
+    Use instead of the builtin ``round`` (round-half-even + binary skew) when
+    seeding an editable cell with a display amount, so a stored price that
+    should read 5000.0 does not become 4999.99.
+    """
+    return float(_round_half_up(value, decimals))
+
+
+def _snap_display(value: float, code: str, rate: float | None) -> float:
+    """Snap a SYP display value to the nearest whole pound when it sits within
+    the USD<->SYP storage round-trip margin.
+
+    Rows written before the storage quantum was widened hold whole-pound
+    prices that read back a hair off (e.g. 5000 stored at 6 places reads
+    4999.99..5000.01 depending on the rate). A SYP price that is within
+    ``rate * 1e-6`` of a whole pound was clearly entered as that whole pound,
+    so it is shown as such; fractional SYP (small rates) is untouched.
+    """
+    if str(code or "").upper() != DISPLAY_CURRENCY_SYP:
+        return float(value)
+    try:
+        rate_value = float(rate or 0)
+    except (TypeError, ValueError):
+        return float(value)
+    if rate_value <= 0:
+        return float(value)
+    nearest = float(round(float(value)))
+    if abs(float(value) - nearest) <= rate_value * 1e-6:
+        return nearest
+    return float(value)
+
+
+def display_price(amount_usd: float | int | None, settings=None, *, rate: float | None = None, field: str = "price") -> float:
+    """Stored USD -> display-currency price, snapped and rounded half-up.
+
+    This is what editable price cells are seeded with: it applies the same
+    whole-pound snapping as the display formatters so the cell value and the
+    formatted text agree.
+    """
+    if rate is None:
+        rate = get_effective_rate(settings)
+    code = get_display_currency(settings) if settings is not None else DEFAULT_DISPLAY_CURRENCY
+    value = _snap_display(to_display(amount_usd, rate), code, rate)
+    decimals = precision_settings.decimals(settings, field) if settings is not None else None
+    if decimals is None:
+        decimals = _default_decimals(settings) if settings is not None else 2
+    return round_half_up(value, decimals)
+
+
+def decimals_for(settings, field: str = "total") -> int:
+    """Decimal places used for arithmetic rounding for ``field``.
+
+    The admin precision setting wins; ``auto`` falls back to the display
+    currency's own convention (2 for both currencies). Display helpers use a
+    value-aware variant so whole SYP figures still render without ".00".
+    """
+    explicit = precision_settings.decimals(settings, field)
+    return _default_decimals(settings) if explicit is None else explicit
 
 
 def get_display_symbol(settings) -> str:
@@ -112,6 +385,41 @@ def get_display_symbol(settings) -> str:
     display_currency = get_display_currency(settings)
     key = _SYMBOL_KEY_BY_CURRENCY[display_currency]
     return settings.get(key, "") or _DEFAULT_SYMBOL_BY_CURRENCY[display_currency]
+
+
+def symbol_for(settings, code: str | None) -> str:
+    """Symbol for an explicit currency code (falls back to the display one)."""
+    normalized = str(code or "").strip().upper()
+    if normalized not in SUPPORTED_DISPLAY_CURRENCIES:
+        return get_display_symbol(settings)
+    if settings is not None:
+        key = _SYMBOL_KEY_BY_CURRENCY[normalized]
+        value = settings.get(key, "")
+        if value:
+            return value
+    return _DEFAULT_SYMBOL_BY_CURRENCY[normalized]
+
+
+def party_currency(settings, code: str | None) -> str:
+    """Resolve a party's stored currency: an explicit SYP/USD wins, otherwise
+    inherit the global display currency. Used to pin a party's invoices and
+    vouchers to the currency it actually deals in."""
+    normalized = str(code or "").strip().upper()
+    if normalized in SUPPORTED_DISPLAY_CURRENCIES:
+        return normalized
+    return get_display_currency(settings)
+
+
+def effective_rate_for(settings, code: str | None) -> float:
+    """Rate to persist alongside an explicit currency snapshot.
+
+    Mirrors :func:`get_effective_rate`: 1.0 for USD (display == stored), the
+    configured SYP-per-USD rate otherwise.
+    """
+    normalized = str(code or "").strip().upper()
+    if normalized == DISPLAY_CURRENCY_USD:
+        return 1.0
+    return get_exchange_rate(settings)
 
 
 def to_display(amount_usd: float | int | None, rate: float) -> float:
@@ -156,26 +464,45 @@ def format_amount(
     symbol: str | None = None,
     with_symbol: bool = True,
     decimals: int | None = None,
+    field: str = "total",
+    code: str | None = None,
 ) -> str:
     """Format a *stored* USD amount as text in the currently displayed currency.
 
-    ``decimals`` defaults to 0 for SYP (amounts are large, so fractional
-    pounds carry no useful meaning) and 2 for USD (cents matter). Pass an
-    explicit value to override either way.
+    ``decimals`` defaults to the admin precision setting for ``field``
+    ("price"/"qty"/"total"); an ``auto`` setting keeps meaningful decimals
+    for the shown value and trims trailing zeros (whole SYP = "13,500",
+    fractional = "0.35"). Pass an explicit number to override either way.
+    ``code`` names the target currency when ``rate``/``symbol`` are pinned to
+    a currency other than the global display currency.
     """
     if rate is None:
         rate = get_effective_rate(settings)
     if symbol is None:
         symbol = get_display_symbol(settings)
+    target_code = str(code or "").upper() if code else (
+        get_display_currency(settings) if settings is not None else DEFAULT_DISPLAY_CURRENCY
+    )
+    value = _snap_display(to_display(amount_usd, rate), target_code, rate)
+    explicit = precision_settings.decimals(settings, field) if settings is not None else None
+    trim = False
     if decimals is None:
-        decimals = _default_decimals(settings)
-    value = to_display(amount_usd, rate)
-    text = f"{value:,.{decimals}f}"
+        if explicit is None:
+            decimals = _auto_decimals(target_code, value)
+            trim = target_code == DISPLAY_CURRENCY_SYP
+        else:
+            decimals = explicit
+    text = f"{_round_half_up(value, decimals):,.{decimals}f}"
+    if trim:
+        text = _trim_trailing_zeros(text)
     return _amount_with_symbol(text, symbol) if with_symbol else text
 
 
 def _round_for_input(value: float, *, decimals: int = 2) -> str:
-    return f"{value:.0f}" if abs(value - round(value)) < 0.005 else f"{value:.{decimals}f}"
+    rounded = _round_half_up(value, decimals)
+    if rounded == rounded.to_integral_value():
+        return f"{int(rounded)}"
+    return f"{rounded:.{decimals}f}"
 
 
 def to_input_text(amount_usd: float | int | None, settings=None, *, rate: float | None = None) -> str:
@@ -183,9 +510,43 @@ def to_input_text(amount_usd: float | int | None, settings=None, *, rate: float 
     in the currently displayed currency."""
     if rate is None:
         rate = get_effective_rate(settings)
-    value = to_display(amount_usd, rate)
+    code = get_display_currency(settings) if settings is not None else DEFAULT_DISPLAY_CURRENCY
+    value = _snap_display(to_display(amount_usd, rate), code, rate)
     # Whole figures are the common case; keep decimals only when they matter.
     return _round_for_input(value)
+
+
+def format_display_input(value: float | int | None, settings=None, *, field: str = "total", decimals: int | None = None) -> str:
+    """Editable-field text for a value already in the *display* currency.
+
+    Rounded to the display decimals (0 for SYP, 2 for USD by default; an
+    explicit admin precision wins), with no thousands separators or symbol so
+    the value can be read back with ``float(...)``. Keeps wide-denomination
+    figures like a SYP total whole so the paid field matches the shown total.
+    """
+    code = get_display_currency(settings) if settings is not None else DEFAULT_DISPLAY_CURRENCY
+    rate = get_exchange_rate(settings) if settings is not None else None
+    numeric = _snap_display(float(value or 0), code, rate)
+    explicit = precision_settings.decimals(settings, field) if settings is not None else None
+    if decimals is None:
+        if explicit is None:
+            decimals = _auto_decimals(code, numeric)
+        else:
+            decimals = explicit
+    text = f"{_round_half_up(numeric, decimals):.{decimals}f}"
+    if explicit is None and decimals:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def format_qty(value: float | int | None, settings=None) -> str:
+    """Quantity formatting: admin qty-decimals when set, else strip trailing
+    zeros (no thousands separators, no forced decimals)."""
+    v = float(value or 0)
+    decimals = precision_settings.decimals(settings, "qty")
+    if decimals is None:
+        return str(int(v)) if v == int(v) else f"{v:.3f}".rstrip("0").rstrip(".")
+    return f"{v:.{decimals}f}"
 
 
 def format_plain(value: float | int | None) -> str:
@@ -198,13 +559,27 @@ def format_plain(value: float | int | None) -> str:
     return _round_for_input(float(value or 0))
 
 
-def format_display_value(value: float | int | None, settings=None, *, symbol: str | None = None, with_symbol: bool = True, decimals: int | None = None) -> str:
-    """Format a value that is *already* in the display currency, with thousands separators."""
+def format_display_value(value: float | int | None, settings=None, *, symbol: str | None = None, with_symbol: bool = True, decimals: int | None = None, field: str = "total") -> str:
+    """Format a value that is *already* in the display currency, with thousands separators.
+
+    ``decimals`` defaults to the admin precision setting for ``field``.
+    """
     if symbol is None:
         symbol = get_display_symbol(settings)
+    target_code = get_display_currency(settings) if settings is not None else DEFAULT_DISPLAY_CURRENCY
+    snap_rate = get_exchange_rate(settings) if settings is not None else None
+    numeric = _snap_display(float(value or 0), target_code, snap_rate)
+    explicit = precision_settings.decimals(settings, field) if settings is not None else None
+    trim = False
     if decimals is None:
-        decimals = _default_decimals(settings)
-    text = f"{float(value or 0):,.{decimals}f}"
+        if explicit is None:
+            decimals = _auto_decimals(target_code, numeric)
+            trim = target_code == DISPLAY_CURRENCY_SYP
+        else:
+            decimals = explicit
+    text = f"{_round_half_up(numeric, decimals):,.{decimals}f}"
+    if trim:
+        text = _trim_trailing_zeros(text)
     return _amount_with_symbol(text, symbol) if with_symbol else text
 
 
@@ -253,12 +628,28 @@ __all__ = [
     "get_display_currency",
     "get_exchange_rate",
     "get_effective_rate",
+    "on_change",
+    "off_change",
+    "set_display_currency",
+    "set_exchange_rate",
+    "invoice_settings",
+    "opening_settings",
+    "invoice_view_settings",
+    "row_display_value",
     "get_display_symbol",
+    "symbol_for",
+    "party_currency",
+    "effective_rate_for",
     "to_display",
     "to_stored",
+    "round_half_up",
+    "display_price",
     "amount_field_label",
+    "decimals_for",
     "format_amount",
     "format_plain",
+    "format_qty",
+    "format_display_input",
     "format_display_value",
     "to_input_text",
     "parse_display_input",

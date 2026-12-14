@@ -3,12 +3,18 @@ from __future__ import annotations
 from html import escape
 
 from nano_offline.core.barcode128 import code128b_svg
+from nano_offline.core.barcode_quality import checksum_warning, detect_barcode_kind
+from nano_offline.core.ean13 import ean13_svg
 from nano_offline.core.qr_gen import qr_svg
 from nano_offline.core.invoice_signing import sign_invoice
 from nano_offline.core import public_verify
 from nano_offline.core.database import Database
+from nano_offline.core import branding
+from nano_offline.core import business_profile
 from nano_offline.core import currency
+from nano_offline.core import font_settings
 from nano_offline.core import invoice_settings
+from nano_offline.services.accounting_rebuilder import OPENING_BALANCE_MARKER
 from nano_offline.services.invoice_service import InvoiceService
 from nano_offline.services.statement_service import StatementService
 
@@ -16,10 +22,29 @@ from nano_offline.services.statement_service import StatementService
 # setting (see AdminCenter's branding section). Kept as a module constant
 # so both the invoice shell and the barcode-label sheet fall back to the
 # same color when the user hasn't customized it yet.
-_DEFAULT_ACCENT = "#0F766E"
+_DEFAULT_ACCENT = "#0B5FCC"
+
+
+def _label_barcode_svg(code: str, *, width: int, height: int, show_text: bool) -> str:
+    """Render a label barcode with the symbology its shape calls for.
+
+    EAN-13 / UPC-A (valid check digit) render as true EAN; long or
+    punctuation-heavy payloads render as QR; everything else stays Code128.
+    Falls back to Code128 whenever an EAN code is invalid so a wrong EAN is
+    never printed.
+    """
+    kind = detect_barcode_kind(code)
+    if kind == "EAN13" and len(code) in (12, 13) and checksum_warning(code) is None:
+        svg = ean13_svg(code, width=width, height=height, show_text=show_text, bar_color="#0F172A")
+        if svg:
+            return svg
+    if kind == "QR":
+        size = max(64, min(width, height))
+        return qr_svg(code, size=size, level="M", quiet_zone=2, dark="#0F172A")
+    return code128b_svg(code, width=width, height=height, show_text=show_text, bar_color="#0F172A")
 
 _STATUS_STYLE = {
-    "paid": ("مدفوعة", "#0F766E", "#E4F5F1"),
+    "paid": ("مدفوعة", "#0B5FCC", "#EAF3FF"),
     "partial": ("مدفوعة جزئيًا", "#B45309", "#FCF1DC"),
     "unpaid": ("غير مدفوعة", "#B42318", "#FBE9E7"),
 }
@@ -42,15 +67,9 @@ class DocumentService:
         rate/symbol applies (see :meth:`_money`), with no formatting glue between
         them -- the caller decides how to lay the two out.
         """
-        if inv is not None and inv.get("invoice_exchange_rate") is not None:
-            rate = float(inv["invoice_exchange_rate"])
-            symbol = inv.get("invoice_currency_symbol") or currency.DEFAULT_DISPLAY_SYMBOL
-            decimals = 2 if (inv.get("invoice_currency_code") == currency.DISPLAY_CURRENCY_USD) else 0
-            amount_text = currency.format_amount(value, rate=rate, symbol=symbol, decimals=decimals, with_symbol=False)
-        else:
-            settings = self._settings()
-            symbol = currency.get_display_symbol(settings)
-            amount_text = currency.format_amount(value, settings, with_symbol=False)
+        settings_view = currency.invoice_settings(inv, self._settings())
+        symbol = currency.get_display_symbol(settings_view)
+        amount_text = currency.format_amount(value, settings_view, with_symbol=False)
         return amount_text, symbol
 
     def _money_text(self, value: float | int | None, inv: dict | None = None) -> str:
@@ -91,13 +110,9 @@ class DocumentService:
             f'{amount_text}</span><span class="sym">{self._e(symbol)}</span></span>'
         )
 
-    @staticmethod
-    def _qty(value: float | int | None) -> str:
-        """Quantity formatting without thousands separators or forced decimals."""
-        v = float(value or 0)
-        if v == int(v):
-            return str(int(v))
-        return f"{v:.3f}".rstrip("0").rstrip(".")
+    def _qty(self, value: float | int | None) -> str:
+        """Quantity formatting honoring the admin quantity-decimals setting."""
+        return currency.format_qty(value, self._settings())
 
     @staticmethod
     def _e(value) -> str:
@@ -129,15 +144,40 @@ class DocumentService:
         except Exception:
             return hex_color
 
-    def _shell(self, title: str, subtitle: str, body: str) -> str:
+    def _shell(
+        self,
+        title: str,
+        subtitle: str,
+        body: str,
+        *,
+        doc_number: str | None = None,
+    ) -> str:
         settings = self._settings()
-        company = self._e(settings.get("company_name") or "نانو")
+        company = self._e(settings.get("company_name") or branding.DEFAULT_COMPANY_NAME)
         display_symbol = self._e(currency.get_display_symbol(settings))
         accent = settings.get("invoice_color") or _DEFAULT_ACCENT
         accent_deep = self._accent_shade(accent)
         tint = self._accent_tint(accent)
         logo = settings.get("company_logo") or ""
         logo_html = f'<img src="{self._e(logo)}" alt="" class="logo"/>' if logo else '<div class="logo logo-fallback"></div>'
+        profile = business_profile.profile(settings)
+        contact_bits = []
+        if profile["phone"]:
+            contact_bits.append(f"<span>هاتف: <b>{self._e(profile['phone'])}</b></span>")
+        if profile["address"]:
+            contact_bits.append(f"<span>{self._e(profile['address'])}</span>")
+        if profile["tax_number"]:
+            contact_bits.append(f"<span>الرقم الضريبي: <b>{self._e(profile['tax_number'])}</b></span>")
+        contact_html = f'<div class="brand-meta">{"".join(contact_bits)}</div>' if contact_bits else ""
+        header_number = title if doc_number is None else doc_number
+        header_number_html = (
+            f'<div class="doc-number">{self._e(header_number)}</div>' if header_number else ""
+        )
+        # Admin-chosen print font/size (separate from the on-screen UI font);
+        # "auto" keeps the default Arabic stack.
+        chosen_family = font_settings.print_family(settings, None)
+        font_stack = f"'{chosen_family}', " if chosen_family else ""
+        base_size = font_settings.print_font_size(settings)
         return f"""<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
@@ -150,10 +190,10 @@ class DocumentService:
 html, body {{ padding:0; }}
 body {{
   direction: rtl;
-  font-family: 'Cairo', 'Segoe UI', Tahoma, Arial, sans-serif;
+  font-family: {font_stack}'Cairo', 'Segoe UI', Tahoma, Arial, sans-serif;
   color:#1E293B;
   margin:0;
-  font-size:12px;
+  font-size:{base_size}px;
   line-height:1.55;
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;
@@ -170,6 +210,8 @@ body {{
 .logo-fallback {{ height:44px; width:44px; border-radius:10px; background:{accent}; }}
 .header-text {{ flex:1; min-width:0; }}
 .brand {{ color:{accent_deep}; font-size:21px; font-weight:800; letter-spacing:.2px; }}
+.brand-meta {{ display:flex; flex-wrap:wrap; gap:2px 12px; margin-top:3px; color:#64748B; font-size:10.5px; }}
+.brand-meta b {{ color:#475569; font-weight:600; }}
 .doc-title-row {{ display:flex; align-items:center; gap:8px; margin-top:6px; flex-wrap:wrap; }}
 .doc-title {{ font-size:16px; font-weight:700; color:#0F172A; }}
 .doc-subtitle {{ font-size:11px; color:#64748B; }}
@@ -214,17 +256,40 @@ td {{ padding:7px 6px; border-bottom:1px solid #E9EEF3; vertical-align:top; font
 tbody tr:nth-child(even) td {{ background:#F8FAFC; }}
 tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
 .money {{ white-space:nowrap; text-align:end; }}
+.inv-table thead {{ display:table-header-group; }}
 .inv-table thead th {{ text-align:center; }}
-.inv-table td {{ text-align:center; }}
+.inv-table thead th:first-child {{ text-align:start; }}
+.inv-table td {{ text-align:start; }}
+.inv-table td.qty-cell {{ text-align:center; }}
+.inv-table td.money {{ text-align:end; }}
+.inv-table tbody tr {{ break-inside:avoid; }}
+.inv-table .item-cell {{ font-weight:600; color:#0F172A; }}
+.inv-table .unit, .inv-table .equiv {{ display:block; margin-top:2px; font-size:10px; color:#64748B; font-weight:400; }}
+.totals-wrap {{ width:58%; margin-inline-start:auto; margin-top:0; break-inside:avoid; }}
+.totals-table {{
+  width:100%; margin:0; border:1px solid #E2E8F0; border-top:0;
+  border-radius:0 0 10px 10px; overflow:hidden;
+}}
+.totals-table tbody tr td {{ background:#FFFFFF; }}
+.totals-table td {{ padding:8px 11px; text-align:start; font-size:11.5px; border-bottom:1px solid #E9EEF3; }}
+.totals-table td:first-child {{ color:#64748B; font-weight:600; }}
+.totals-table td.money {{ text-align:end; }}
+.totals-table tr:last-child td {{ border-bottom:0; }}
+.totals-table .total-row td {{ background:{tint}; color:{accent_deep}; font-size:13px; font-weight:800; }}
+.totals-table .remaining-row td {{ background:#FFF7ED; color:#B45309; font-weight:800; }}
+.totals-table .settled-row td {{ background:#EAF3FF; color:#0B5FCC; font-weight:800; }}
+.totals-table .fx {{ display:block; margin-top:1px; font-size:9.5px; font-weight:600; color:#94A3B8; }}
 .money-wrap {{
   display:inline-flex; align-items:baseline; gap:3px;
   direction:rtl; unicode-bidi:isolate; white-space:nowrap; font-variant-numeric:tabular-nums;
 }}
-.note {{ border:1px solid #BFD5E8; background:#EEF6FC; border-radius:10px; padding:10px 12px; margin-top:14px; font-size:11.5px; }}
+table th, table td {{ text-align:center; }}
+.note {{ border:1px solid #BFD5E8; background:#EEF6FC; border-radius:10px; padding:10px 12px; margin-top:14px; font-size:11.5px; break-inside:avoid; }}
 .note b {{ color:{accent_deep}; }}
 .footer {{
   margin-top:20px; border-top:1px solid #E2E8F0; padding-top:10px;
   display:flex; justify-content:space-between; color:#94A3B8; font-size:9.5px;
+  break-inside:avoid;
 }}
 .currency::after {{ content:' {display_symbol}'; }}
 .sheet {{ position:relative; }}
@@ -244,7 +309,7 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
 .progress-fill {{ height:100%; border-radius:999px; background:{accent}; }}
 .metric .fx {{ display:block; margin-top:2px; font-size:10px; font-weight:600; color:#94A3B8; }}
 .equiv {{ display:block; margin-top:1px; font-size:10px; color:#64748B; }}
-.sign-row {{ display:flex; gap:16px; margin-top:26px; align-items:flex-end; }}
+.sign-row {{ display:flex; gap:16px; margin-top:26px; align-items:flex-end; break-inside:avoid; }}
 .verify-box {{
   flex:0 0 auto; text-align:center; font-size:9px; color:#64748B; line-height:1.4;
 }}
@@ -258,21 +323,41 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
   {logo_html}
   <div class="header-text">
     <div class="brand">{company}</div>
+    {contact_html}
     <div class="doc-title-row"><span class="doc-title">{self._e(subtitle)}</span></div>
   </div>
-  <div class="doc-number">{self._e(title)}</div>
+  {header_number_html}
 </div>
 {body}
-<div class="footer"><span>تم إنشاء المستند محليًا بواسطة نانو</span><span>Nano Offline</span></div>
+<div class="footer"><span>تم إنشاء المستند محليًا بواسطة {branding.APP_NAME_AR}</span><span>{branding.APP_NAME_EN}</span></div>
 </div></body></html>"""
 
     def invoice_html(self, invoice_id: int) -> str:
         inv = self.invoices.get_invoice(invoice_id)
         if not inv:
             raise ValueError("الفاتورة غير موجودة")
+        return self.invoice_html_for(inv)
+
+    def invoice_html_for(self, inv: dict) -> str:
+        """Render an already-assembled invoice dict through the *same* template
+        as :meth:`invoice_html`.
+
+        Used for a live cart preview before the invoice row exists, so the
+        preview IS the document that will be printed (identical layout,
+        fields, totals, QR and print-option snapshot handling) rather than a
+        throwaway table.
+        """
         settings = self._settings()
-        kind = "فاتورة بيع" if inv["type"] == "sale" else "فاتورة شراء"
-        party_label = "العميل" if inv["type"] == "sale" else "المورد"
+        print_options = invoice_settings.print_snapshot(inv, settings)
+        labels = business_profile.labels_for_type(print_options["business_type"])
+        show_number = bool(print_options["show_number"])
+        show_barcode = bool(print_options["show_barcode"])
+        show_progress = bool(print_options["show_progress"])
+        kind = labels["sale_title"] if inv["type"] == "sale" else labels["purchase_title"]
+        party_label = labels["customer_label"] if inv["type"] == "sale" else "المورد"
+        item_label = labels["item_label"]
+        quantity_label = labels["quantity_label"]
+        reference_label = labels["reference_label"]
         status_key = str(inv.get("payment_status") or "unpaid")
         status_text, status_fg, status_bg = _STATUS_STYLE.get(status_key, ("—", "#475569", "#F1F5F9"))
 
@@ -314,20 +399,20 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
             except Exception:
                 unit_map = {}
 
-        def _equiv_cell(line: dict) -> str:
+        def _equiv_text(line: dict) -> str:
             try:
                 _iid = int(line.get("item_id")) if line.get("item_id") is not None else None
             except (TypeError, ValueError):
-                return self._qty(line.get("quantity"))
+                return ""
             _siblings = unit_map.get(_iid) if _iid is not None else None
             if not _siblings or len(_siblings) < 2:
-                return self._qty(line.get("quantity"))
+                return ""
             try:
                 _base_qty = float(line.get("quantity_in_base") or 0)
             except (TypeError, ValueError):
-                return self._qty(line.get("quantity"))
+                return ""
             if _base_qty <= 0:
-                return self._qty(line.get("quantity"))
+                return ""
             try:
                 _line_uid = int(line.get("unit_id")) if line.get("unit_id") is not None else None
             except (TypeError, ValueError):
@@ -338,24 +423,25 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
                     continue
                 _mark = "=" if _u["is_base"] else "≈"
                 _parts.append(f"{_mark} {self._qty(_base_qty / _u['factor'])} {self._e(_u['name'] or '')}".strip())
-            if not _parts:
-                return self._qty(line.get("quantity"))
-            return f"{self._qty(line.get('quantity'))}<span class=\"equiv\">{'، '.join(_parts)}</span>"
+            return "، ".join(_parts)
 
         line_rows = []
-        for idx, line in enumerate(inv["lines"], start=1):
+        for line in inv["lines"]:
             description = line.get("description") or line.get("item_name") or "—"
-            unit = line.get("unit_abbreviation") or line.get("unit_name") or "—"
+            unit = line.get("unit_abbreviation") or line.get("unit_name") or ""
+            unit_html = f'<span class="unit">{self._e(unit)}</span>' if unit else ""
+            equiv_text = _equiv_text(line) if print_options.get("show_unit_equiv") else ""
+            equiv_html = f'<span class="equiv">{equiv_text}</span>' if equiv_text else ""
             line_rows.append(
-                f"<tr><td>{idx}</td><td>{self._e(description)}</td>"
-                f"<td>{self._e(unit)}</td><td class='money'>{_equiv_cell(line)}</td>"
+                f"<tr><td class='item-cell'>{self._e(description)}</td>"
+                f"<td class='qty-cell'>{self._qty(line.get('quantity'))}{unit_html}{equiv_html}</td>"
                 f"<td class='money'>{self._money(line['unit_price'], inv)}</td>"
                 f"<td class='money'>{self._money(line['total'], inv)}</td></tr>"
             )
 
         remaining = max(0.0, float(inv.get("remaining_amount") or 0))
         reference_html = (
-            f'<span class="sep">|</span> المرجع: <b>{self._e(inv.get("reference"))}</b>'
+            f'<span>{self._e(reference_label)}: <b>{self._e(inv.get("reference"))}</b></span>'
             if inv.get("reference")
             else ""
         )
@@ -363,11 +449,24 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
         rate_html = ""
         rate = inv.get("invoice_exchange_rate")
         code = inv.get("invoice_currency_code")
-        has_fx = rate is not None and code == currency.DISPLAY_CURRENCY_SYP
+        try:
+            rate_value = float(rate or 0)
+        except (TypeError, ValueError):
+            rate_value = 0.0
+        show_rate = bool(print_options["show_exchange_rate"]) and rate is not None and rate_value > 0
+        has_fx = show_rate and code == currency.DISPLAY_CURRENCY_SYP
         if has_fx:
             rate_html = (
                 '<div class="rate-note">سعر صرف الدولار وقت إصدار الفاتورة: '
-                f'<b>1 $ = {float(rate):,.0f} {self._e(inv.get("invoice_currency_symbol") or "ل.س")}</b>'
+                f'<b>1 $ = {rate_value:,.0f} {self._e(inv.get("invoice_currency_symbol") or "ل.س")}</b>'
+                "</div>"
+            )
+        elif show_rate and code == currency.DISPLAY_CURRENCY_USD and rate_value > 1:
+            # USD invoice: still surface the rate that was in force at issuance
+            # (the amounts themselves stay in USD, printed without conversion).
+            rate_html = (
+                '<div class="rate-note">سعر الصرف المعتمد عند إصدار الفاتورة: '
+                f"<b>1 $ = {rate_value:,.0f} ل.س</b>"
                 "</div>"
             )
 
@@ -378,7 +477,11 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
             # reader back up to the rate-note to do the conversion themselves.
             return f'<span class="fx">${float(value or 0):,.2f}</span>' if has_fx else ""
 
-        num_barcode = code128b_svg(str(int(inv["id"])), width=100, height=26, show_text=False, bar_color="#0F172A")
+        num_barcode = (
+            code128b_svg(str(int(inv["id"])), width=100, height=26, show_text=False, bar_color="#0F172A")
+            if show_barcode
+            else ""
+        )
         total = float(inv.get("total") or 0)
         party_key = str(inv.get("customer_id") or inv.get("supplier_id") or inv.get("party_name") or "-")
         verify_token = sign_invoice(
@@ -397,61 +500,113 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
         paid_ratio = max(0.0, min(1.0, (paid / total))) if total > 1e-9 else 1.0
         watermark_html = '<div class="watermark">غير مدفوعة</div>' if status_key == "unpaid" else ""
 
-        # Admin-configurable display number, due date, footer terms, and
-        # optional sign/verify boxes -- see core.invoice_settings. All read
-        # fresh on every print, so an admin change applies retroactively to
-        # every invoice's next print/PDF without touching any stored data.
+        # Display numbering stays live (prefix/padding are presentation-only
+        # and intentionally retroactive), while the remaining print choices
+        # come from the invoice's frozen snapshot so a later admin change
+        # cannot alter a historical reprint.
         display_number = invoice_settings.format_invoice_number(int(inv["id"]), settings)
-        due_date = invoice_settings.due_date_for(inv.get("invoice_date"), settings)
+        due_date = invoice_settings.due_date_from_days(
+            inv.get("invoice_date"), print_options.get("due_days")
+        )
         due_html = (
-            f'<span class="sep">|</span> الاستحقاق: <b>{self._e(due_date.isoformat())}</b>'
+            f'<span>الاستحقاق: <b>{self._e(due_date.isoformat())}</b></span>'
             if due_date and status_key != "paid"
             else ""
         )
-        footer_note = invoice_settings.footer_text(settings)
+        footer_note = str(print_options.get("footer_text") or "").strip()
         footer_html = f'<div class="note">{self._e(footer_note)}</div>' if footer_note else ""
         verify_box_html = (
             f'<div class="verify-box">{verify_qr}'
-            f'<span>تحقق من الفاتورة</span>'
+            f'<span>امسح للتحقق من الفاتورة</span>'
             f'<div class="verify-token">رمز التحقق: <b>{public_token}</b></div></div>'
-            if invoice_settings.show_verify_qr(settings)
+            if print_options.get("show_verify_qr")
             else ""
         )
         sign_row_html = f'<div class="sign-row">{verify_box_html}</div>' if verify_box_html else ""
 
+        meta_bits: list[str] = []
+        if show_number:
+            meta_bits.append(f'<span>رقم الفاتورة: <b>#{self._e(display_number)}</b></span>')
+        if show_barcode:
+            meta_bits.append(f'<span class="num-barcode">{num_barcode}</span>')
+        meta_bits.append(f"<span>التاريخ: <b>{self._e(inv['invoice_date'])}</b></span>")
+        if due_html:
+            meta_bits.append(due_html)
+        meta_bits.append(
+            f"<span>{party_label}: <b>{self._e(inv.get('party_name') or 'نقدي')}</b></span>"
+        )
+        if reference_html:
+            meta_bits.append(reference_html)
+        meta_bits.append(
+            f'<span class="badge" style="color:{status_fg};background:{status_bg}">'
+            f"{self._e(status_text)}</span>"
+        )
+        meta_row_html = '<span class="sep">|</span>'.join(meta_bits)
+
+        totals_rows = [
+            f'<tr class="total-row"><td>الإجمالي</td>'
+            f'<td class="money">{self._money(total, inv)}{_fx_line(total)}</td></tr>',
+        ]
+        if paid > 0:
+            totals_rows.append(
+                f'<tr><td>المدفوع</td>'
+                f'<td class="money">{self._money(paid, inv)}{_fx_line(paid)}</td></tr>'
+            )
+        if print_options.get("show_remaining"):
+            remaining_class = "remaining-row" if remaining > 1e-9 else "settled-row"
+            totals_rows.append(
+                f'<tr class="{remaining_class}"><td>المتبقي</td>'
+                f'<td class="money">{self._money(remaining, inv)}{_fx_line(remaining)}</td></tr>'
+            )
+        totals_html = (
+            '<div class="totals-wrap"><table class="totals-table"><tbody>'
+            + "".join(totals_rows)
+            + "</tbody></table></div>"
+        )
+
+        progress_html = ""
+        if show_progress:
+            progress_html = (
+                '<div class="progress-wrap">'
+                f'<div class="progress-label"><span>نسبة السداد</span>'
+                f"<span>{round(paid_ratio * 100)}٪</span></div>"
+                f'<div class="progress-track"><div class="progress-fill" '
+                f'style="width:{paid_ratio * 100:.1f}%"></div></div>'
+                "</div>"
+            )
+
+        # Real user notes belong on the printed invoice, but the internal
+        # opening-balance marker (see accounting_rebuilder) must never leak
+        # onto paper -- it is an implementation detail of converted
+        # opening-stock invoices, not something the customer should read.
+        notes_text = (inv.get("notes") or "").replace(OPENING_BALANCE_MARKER, "").strip()
+        notes_html = (
+            f'<div class="note"><b>ملاحظات:</b> {self._e(notes_text)}</div>'
+            if notes_text
+            else ""
+        )
         body = f"""
 {watermark_html}
 <div class="meta-row">
-  <span>رقم الفاتورة: <b>#{self._e(display_number)}</b></span>
-  <span class="num-barcode">{num_barcode}</span>
-  <span class="sep">|</span>
-  <span>التاريخ: <b>{self._e(inv['invoice_date'])}</b></span>
-  {due_html}
-  <span class="sep">|</span>
-  <span>{party_label}: <b>{self._e(inv.get('party_name') or 'نقدي')}</b></span>
-  {reference_html}
-  <span class="sep">|</span>
-  <span class="badge" style="color:{status_fg};background:{status_bg}">{self._e(status_text)}</span>
+  {meta_row_html}
 </div>
 {rate_html}
-<div class="grid">
-  <div class="metric"><small>الإجمالي</small><strong class="money">{self._money(inv['total'], inv)}</strong>{_fx_line(total)}</div>
-  <div class="metric"><small>المدفوع</small><strong class="money">{self._money(inv['paid_amount'], inv)}</strong>{_fx_line(paid)}</div>
-  <div class="metric"><small>المتبقي</small><strong class="money">{self._money(remaining, inv)}</strong>{_fx_line(remaining)}</div>
-</div>
-<div class="progress-wrap">
-  <div class="progress-label"><span>نسبة السداد</span><span>{round(paid_ratio * 100)}٪</span></div>
-  <div class="progress-track"><div class="progress-fill" style="width:{paid_ratio * 100:.1f}%"></div></div>
-</div>
 <table class="inv-table">
-<thead><tr><th>#</th><th>البيان</th><th>الوحدة</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead>
+<thead><tr><th>{self._e(item_label)}</th><th>{self._e(quantity_label)}</th><th>السعر</th><th>الإجمالي</th></tr></thead>
 <tbody>{''.join(line_rows)}</tbody>
 </table>
-{f'<div class="note"><b>ملاحظات:</b> {self._e(inv.get("notes"))}</div>' if inv.get('notes') else ''}
+{totals_html}
+{progress_html}
+{notes_html}
 {footer_html}
 {sign_row_html}
 """
-        return self._shell(f"#{self._e(display_number)}", kind, body)
+        return self._shell(
+            kind,
+            kind,
+            body,
+            doc_number=f"#{display_number}" if show_number else "",
+        )
 
     def statement_html(
         self,
@@ -537,7 +692,6 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
         closed_at = self._e(close_result.get("closed_at") or close_result.get("date") or "")
         user = self._e(close_result.get("username") or "—")
         adj = "نعم" if close_result.get("adjustment_posted") else "لا"
-        sales = float(summary.get("sales") or 0)
         # Prefer today's sales if provided as today_sales
         today_sales = float(summary.get("today_sales") or summary.get("sales_today") or 0)
         body = f"""
@@ -561,9 +715,121 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
     <tr><td>ملاحظة</td><td>{note}</td></tr>
     <tr><td>مبيعات اليوم (إن توفرت)</td><td class="money">{self._money(today_sales)}</td></tr>
   </table>
-  <p class="muted">تقرير داخلي من نانو — للأرشفة والمراجعة.</p>
+  <p class="muted">تقرير داخلي من {branding.APP_NAME_AR} — للأرشفة والمراجعة.</p>
 """
         return self._shell("إغلاق يوم الصندوق", closed_at, body)
+
+    def voucher_html(self, voucher: dict) -> str:
+        """Printable receipt/payment voucher (سند قبض / سند دفع).
+
+        Built on the same :meth:`_shell` as invoices, statements and the
+        day-close report so the branding header (logo, company name and
+        contacts), typography, money formatting and the A4/thermal print
+        profile all match every other document -- the voucher previously used
+        its own bespoke 80mm-only HTML and looked like a different app.
+        """
+        receipt = str(voucher.get("voucher_type")) == "receipt"
+        title = "سند قبض" if receipt else "سند دفع"
+        party_label = "العميل" if receipt else "المورد"
+        voucher_id = voucher.get("id")
+        date_text = self._e(voucher.get("voucher_date") or "—")
+        party_text = self._e(voucher.get("party_name") or "نقدي")
+        reference_text = self._e(voucher.get("reference") or "—")
+
+        alloc_rows = []
+        for alloc in voucher.get("allocations") or []:
+            alloc_rows.append(
+                f"<tr><td>فاتورة #{self._e(alloc.get('invoice_id'))}</td>"
+                f"<td class='money'>{self._money(alloc.get('amount'))}</td></tr>"
+            )
+        allocations_html = (
+            "<table><thead><tr><th>توزيع على الفواتير</th><th>المبلغ</th></tr></thead>"
+            f"<tbody>{''.join(alloc_rows)}</tbody></table>"
+            if alloc_rows
+            else ""
+        )
+
+        notes = voucher.get("notes")
+        notes_html = f'<div class="note"><b>ملاحظات:</b> {self._e(notes)}</div>' if str(notes or "").strip() else ""
+
+        body = f"""
+<div class="meta-row">
+  <span>النوع: <b>{self._e(title)}</b></span>
+  <span class="sep">|</span>
+  <span>التاريخ: <b>{date_text}</b></span>
+  <span class="sep">|</span>
+  <span>{party_label}: <b>{party_text}</b></span>
+  <span class="sep">|</span>
+  <span>المرجع: <b>{reference_text}</b></span>
+</div>
+<div class="grid">
+  <div class="metric"><small>المبلغ</small><strong>{self._money(voucher.get('amount'))}</strong></div>
+  <div class="metric"><small>موزّع على فواتير</small><strong>{self._money(voucher.get('allocated_amount'))}</strong></div>
+  <div class="metric"><small>على الحساب</small><strong>{self._money(voucher.get('unallocated_amount'))}</strong></div>
+</div>
+{allocations_html}
+{notes_html}
+"""
+        doc_number = f"سند #{voucher_id}" if voucher_id is not None else title
+        return self._shell(title, title, body, doc_number=doc_number)
+
+    def section_ticket_preview_html(
+        self,
+        section: dict,
+        lines: list[dict],
+        *,
+        reference: str = "(معاينة)",
+        invoice_no: int | str = "—",
+        void: bool = False,
+    ) -> str:
+        """A thermal-style HTML preview of a section's station ticket.
+
+        Also used as the printable document for sections whose printer is a
+        system (Windows) printer. Prices are intentionally omitted, matching
+        what the kitchen actually receives.
+        """
+        name = self._e(section.get("name") or "قسم")
+        rows = "".join(
+            f'<div class="ln">إلغاء {self._e(line.get("quantity"))} × {self._e(line.get("name"))}</div>'
+            if (void or line.get("void"))
+            else f'<div class="ln">{self._e(line.get("quantity"))} × {self._e(line.get("name"))}</div>'
+            for line in lines
+        )
+        heading = "إلغاء" if void else name
+        sub = "إلغاء — بلا أسعار" if void else "تذكرة تحضير — بلا أسعار"
+        foot = "إلغاء" if void else "تحضير"
+        return f"""<!doctype html><html dir="rtl"><head><meta charset="utf-8">
+<style>
+  body {{ font-family: monospace, "Courier New"; padding: 8px; color:#000; background:#fff; }}
+  .h {{ text-align: center; font-weight: bold; font-size: 18px; }}
+  .sub {{ text-align: center; font-size: 12px; color:#333; }}
+  .ln {{ font-size: 14px; margin: 4px 0; font-weight: 600; }}
+  .div {{ border-top: 1px dashed #000; margin: 6px 0; }}
+  .foot {{ text-align: center; font-weight: bold; margin-top: 6px; }}
+</style></head><body>
+<div class="h">{heading}</div>
+<div class="sub">{sub}</div>
+<div class="div"></div>
+<div class="ln">فاتورة: #{self._e(invoice_no)}  {self._e(reference)}</div>
+<div class="div"></div>
+{rows or '<div class="ln">—</div>'}
+<div class="div"></div>
+<div class="foot">{foot} — {self._e(name)}</div>
+</body></html>"""
+
+    def section_ticket_html(self, section: dict, invoice: dict, lines: list[dict], *, void: bool = False) -> str:
+        """Printable station ticket for a real invoice (system printers)."""
+        try:
+            number = invoice_settings.format_invoice_number(int(invoice.get("id")), self._settings())
+        except Exception:
+            number = invoice.get("id", "—")
+        return self.section_ticket_preview_html(
+            section,
+            [{"name": line.get("name"), "quantity": line.get("quantity")} for line in lines],
+            reference=str(invoice.get("reference") or "").strip(),
+            invoice_no=number,
+            void=void,
+        )
 
     def barcode_labels_html(
         self,
@@ -573,6 +839,8 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
         include_price_qr: bool = False,
         label_size: tuple[int, int] = (210, 54),
         show_text: bool = True,
+        show_price: bool = True,
+        show_company_name: bool = False,
         layout: str = "sheet",
         roll_width_mm: int = 58,
     ) -> str:
@@ -596,6 +864,8 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
         ``label_size``/``show_text``: admin-configurable sticker size
         (core.barcode_settings.label_dimensions) and whether the human-
         readable code is printed under the bars.
+        ``show_price`` and ``show_company_name`` control the corresponding
+        text inside each label; the optional price QR remains independent.
 
         ``layout``: ``"sheet"`` (default, unchanged from before) lays labels
         out on an A4 grid of ``columns`` columns via the shared invoice shell
@@ -611,6 +881,7 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
         """
         settings = self._settings()
         accent = settings.get("invoice_color") or _DEFAULT_ACCENT
+        company = self._e(settings.get("company_name") or branding.DEFAULT_COMPANY_NAME)
         lbl_width, lbl_height = label_size
         is_roll = layout == "roll"
         cells = []
@@ -620,13 +891,19 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
                 continue
             name = self._e(label.get("name") or "")
             price = label.get("price")
+            company_html = f'<div class="lbl-company">{company}</div>' if show_company_name else ""
             price_qr_html = ""
             if price is not None:
-                price_html = f'<div class="lbl-price">{self._money(price)}</div>'
+                price_html = f'<div class="lbl-price">{self._money(price)}</div>' if show_price else ""
+                qr_html = ""
                 if include_price_qr:
                     qr_text = f"{label.get('name') or ''}\nالسعر: {self._money_text(price)}"
                     price_qr = qr_svg(qr_text, size=60, level="M", quiet_zone=1, dark="#0F172A")
-                    price_qr_html = f'<div class="lbl-price-row">{price_html}<div class="lbl-price-qr">{price_qr}</div></div>'
+                    qr_html = f'<div class="lbl-price-qr">{price_qr}</div>'
+                if price_html and qr_html:
+                    price_qr_html = f'<div class="lbl-price-row">{price_html}{qr_html}</div>'
+                elif qr_html:
+                    price_qr_html = f'<div class="lbl-price-row">{qr_html}</div>'
                 else:
                     price_qr_html = price_html
             # On a roll label the barcode is the whole point of the strip, so
@@ -635,9 +912,10 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
             # own viewBox keeps bar proportions correct at any final size).
             svg_width = 380 if is_roll else lbl_width
             svg_height = int(lbl_height * (380 / lbl_width)) if is_roll else lbl_height
-            svg = code128b_svg(code, width=svg_width, height=svg_height, show_text=show_text, bar_color="#0F172A")
+            svg = _label_barcode_svg(code, width=svg_width, height=svg_height, show_text=show_text)
             cells.append(
                 f'<div class="lbl">'
+                f"{company_html}"
                 f'<div class="lbl-name">{name}</div>'
                 f'<div class="lbl-barcode">{svg}</div>'
                 f"{price_qr_html}"
@@ -659,6 +937,7 @@ tbody tr:last-child td {{ border-bottom:1px solid #E2E8F0; }}
   text-align:center; page-break-inside:avoid; background:#fff;
   box-shadow: inset 0 0 0 1px {tint};
 }}
+.lbl-company {{ font-size:8px; font-weight:600; color:#64748B; margin-bottom:2px; }}
 .lbl-name {{
   font-size:10.5px; font-weight:700; margin-bottom:4px; color:#0F172A;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
@@ -706,12 +985,15 @@ body {{
   page-break-after:always; break-after:page;
 }}
 .lbl:last-child {{ page-break-after:auto; break-after:auto; }}
+.lbl-company {{ font-size:9px; font-weight:600; color:#64748B; margin-bottom:1mm; }}
 .lbl-name {{
   font-size:12px; font-weight:700; margin-bottom:2mm; color:#0F172A;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }}
 .lbl-barcode svg {{ width:100%; height:auto; display:block; }}
 .lbl-price {{ font-size:14px; font-weight:800; direction:ltr; color:{accent}; margin-top:2mm; }}
+.lbl-price .money-wrap {{ display:flex; flex-direction:column; align-items:center; gap:0; white-space:normal; }}
+.lbl-price .money-wrap .amt, .lbl-price .money-wrap .sym {{ white-space:nowrap; }}
 .lbl-price-row {{ display:flex; align-items:center; justify-content:center; gap:6px; margin-top:2mm; }}
 .lbl-price-qr {{ line-height:0; }}
 </style>
@@ -766,7 +1048,7 @@ body {{
     {fact_rows}
   </div>
 </div>
-<div class="note"><b>كيف تُستخدم:</b> امسح هذا الرمز بتطبيق نانو على أي جهاز آخر لإضافة هذه المادة بكل بياناتها مباشرة، بدل إعادة كتابتها يدويًا. {caption}</div>
+<div class="note"><b>كيف تُستخدم:</b> امسح هذا الرمز بتطبيق {branding.APP_NAME_AR} على أي جهاز آخر لإضافة هذه المادة بكل بياناتها مباشرة، بدل إعادة كتابتها يدويًا. {caption}</div>
 """
         style_extra = """
 <style>
@@ -859,12 +1141,37 @@ body {{
             return "كل الفترة"
         return f"من {date_from or 'البداية'} إلى {date_to or 'النهاية'}"
 
-    def pnl_report_html(self, report: dict, *, date_from: str | None, date_to: str | None) -> str:
+    def pnl_report_html(
+        self,
+        report: dict,
+        *,
+        date_from: str | None,
+        date_to: str | None,
+        comparison: dict | None = None,
+        trend: list[dict] | None = None,
+    ) -> str:
         """Printable income-statement (P&L) report -- mirrors ReportsCenter._render_pnl."""
         expense_rows = "".join(
             f"<tr><td>{idx}</td><td>{self._e(row['category'])}</td>"
             f"<td class='money'>{self._money(row['amount'])}</td><td>{int(row['count'])}</td></tr>"
             for idx, row in enumerate(report.get("expense_breakdown") or [], start=1)
+        )
+        comparison_rows = "".join(
+            f"<tr><td>{label}</td><td class='money'>{self._money(comparison['metrics'][key]['previous'])}</td>"
+            f"<td class='money'>{self._money(comparison['metrics'][key]['current'])}</td>"
+            f"<td class='money'>{self._money(comparison['metrics'][key]['difference'])}</td></tr>"
+            for key, label in (
+                ("sales", "المبيعات"),
+                ("gross_profit", "مجمل الربح"),
+                ("expenses", "المصروفات"),
+                ("net_profit", "صافي الربح"),
+            )
+        ) if comparison else ""
+        trend_rows = "".join(
+            f"<tr><td>{self._e(row['month'])}</td><td class='money'>{self._money(row['sales'])}</td>"
+            f"<td class='money'>{self._money(row['gross_profit'])}</td>"
+            f"<td class='money'>{self._money(row['expenses'])}</td><td class='money'>{self._money(row['net_profit'])}</td></tr>"
+            for row in (trend or [])
         )
         body = f"""
 <div class="meta-row"><span>الفترة: <b>{self._e(self._period_label(date_from, date_to))}</b></span></div>
@@ -873,13 +1180,25 @@ body {{
   <div class="metric"><small>تكلفة المبيعات</small><strong class="money">{self._money(report['cogs'])}</strong></div>
   <div class="metric"><small>مجمل الربح</small><strong class="money">{self._money(report['gross_profit'])}</strong><span class="fx">هامش {report['gross_margin_percent']:.1f}٪</span></div>
   <div class="metric"><small>المصروفات</small><strong class="money">{self._money(report['expenses'])}</strong></div>
-  <div class="metric"><small>صافي الربح</small><strong class="money">{self._money(report['net_profit'])}</strong></div>
+  <div class="metric"><small>صافي الربح</small><strong class="money">{self._money(report['net_profit'])}</strong><span class="fx">هامش صافي {report['net_margin_percent']:.1f}٪</span></div>
+  <div class="metric"><small>الزيادة على التكلفة</small><strong>{report['markup_percent']:.1f}٪</strong></div>
   <div class="metric"><small>المشتريات</small><strong class="money">{self._money(report['purchases'])}</strong></div>
+  <div class="metric"><small>مخزون أول المدة (ليس شراءً)</small><strong class="money">{self._money(report['opening_inventory'])}</strong></div>
 </div>
 <table>
 <thead><tr><th>#</th><th>التصنيف</th><th>المبلغ</th><th>عدد الحركات</th></tr></thead>
 <tbody>{expense_rows or '<tr><td colspan="4">لا توجد مصروفات في الفترة.</td></tr>'}</tbody>
 </table>
+{(
+    '<div class="doc-title">اتجاه الأداء الشهري</div><table><thead><tr><th>الشهر</th><th>المبيعات</th><th>مجمل الربح</th><th>المصروفات</th><th>صافي الربح</th></tr></thead><tbody>'
+    + (trend_rows or '<tr><td colspan="5">لا توجد بيانات.</td></tr>')
+    + '</tbody></table>'
+) if trend is not None else ''}
+{(
+    '<div class="doc-title">مقارنة الفترة السابقة</div><table><thead><tr><th>المؤشر</th><th>السابق</th><th>الحالي</th><th>الفرق</th></tr></thead><tbody>'
+    + comparison_rows
+    + '</tbody></table>'
+) if comparison else ''}
 """
         return self._shell("قائمة الدخل", "قائمة الدخل والربحية", body)
 
@@ -896,13 +1215,14 @@ body {{
         invoice_rows = "".join(
             f"<tr><td>#{self._e(row['id'])}</td><td>{self._e(row['invoice_date'])}</td>"
             f"<td>{self._e(row['customer_name'])}</td><td class='money'>{self._money(row['total'])}</td>"
-            f"<td class='money'>{self._money(row['gross_profit'])}</td><td>{row['margin_percent']:.1f}٪</td></tr>"
+            f"<td class='money'>{self._money(row['gross_profit'])}</td><td>{row['margin_percent']:.1f}٪</td>"
+            f"<td>{row['markup_percent']:.1f}٪</td></tr>"
             for row in invoices
         )
         item_rows = "".join(
             f"<tr><td>{self._e(row['item_name'])}</td><td class='money'>{self._money(row['revenue'])}</td>"
             f"<td class='money'>{self._money(row['cogs'])}</td><td class='money'>{self._money(row['gross_profit'])}</td>"
-            f"<td>{row['margin_percent']:.1f}٪</td></tr>"
+            f"<td>{row['margin_percent']:.1f}٪</td><td>{row['markup_percent']:.1f}٪</td></tr>"
             for row in items
         )
         body = f"""
@@ -914,13 +1234,13 @@ body {{
 </table>
 <div class="doc-title" style="margin:16px 0 6px">ربحية الفواتير</div>
 <table>
-<thead><tr><th>الفاتورة</th><th>التاريخ</th><th>العميل</th><th>المبيعات</th><th>الربح</th><th>الهامش</th></tr></thead>
-<tbody>{invoice_rows or '<tr><td colspan="6">لا توجد فواتير بيع في الفترة.</td></tr>'}</tbody>
+<thead><tr><th>الفاتورة</th><th>التاريخ</th><th>العميل</th><th>المبيعات</th><th>الربح</th><th>الهامش</th><th>الزيادة على التكلفة</th></tr></thead>
+<tbody>{invoice_rows or '<tr><td colspan="7">لا توجد فواتير بيع في الفترة.</td></tr>'}</tbody>
 </table>
 <div class="doc-title" style="margin:16px 0 6px">ربحية المواد والخدمات</div>
 <table>
-<thead><tr><th>المادة</th><th>المبيعات</th><th>التكلفة</th><th>الربح</th><th>الهامش</th></tr></thead>
-<tbody>{item_rows or '<tr><td colspan="5">لا توجد مواد مباعة في الفترة.</td></tr>'}</tbody>
+<thead><tr><th>المادة</th><th>المبيعات</th><th>التكلفة</th><th>الربح</th><th>الهامش</th><th>الزيادة على التكلفة</th></tr></thead>
+<tbody>{item_rows or '<tr><td colspan="6">لا توجد مواد مباعة في الفترة.</td></tr>'}</tbody>
 </table>
 """
         return self._shell("الربحية", "ربحية الفواتير والمواد", body)
@@ -951,6 +1271,7 @@ body {{
     def balances_report_html(
         self, *, customers: dict, suppliers: dict,
         open_customers: list[dict], open_suppliers: list[dict], as_of: str | None,
+        customer_aging: dict | None = None, supplier_aging: dict | None = None,
     ) -> str:
         """Printable party-balances report -- mirrors ReportsCenter._render_balances."""
 
@@ -973,6 +1294,24 @@ body {{
                 for row in rows
             )
 
+        def aging_metrics(report: dict | None) -> str:
+            if not report:
+                return ""
+            values = report["buckets"]
+            return (
+                "<div class='grid'>"
+                + "".join(
+                    f"<div class='metric'><small>{label}</small><strong class='money'>{self._money(values[key])}</strong></div>"
+                    for key, label in (
+                        ("0-30", "0–30 يوم (عمر الفاتورة)"),
+                        ("31-60", "31–60 يوم"),
+                        ("61-90", "61–90 يوم"),
+                        ("90+", "أكثر من 90 يوم"),
+                    )
+                )
+                + "</div>"
+            )
+
         body = f"""
 <div class="meta-row"><span>كما في: <b>{self._e(as_of or 'آخر حركة')}</b></span></div>
 <div class="grid">
@@ -981,6 +1320,7 @@ body {{
   <div class="metric"><small>ذمم الموردين</small><strong class="money">{self._money(suppliers['positive_total'])}</strong></div>
   <div class="metric"><small>دفعات مقدمة للموردين</small><strong class="money">{self._money(suppliers['credit_total'])}</strong></div>
 </div>
+{aging_metrics(customer_aging)}
 <div class="doc-title" style="margin:6px 0">العملاء</div>
 <table>
 <thead><tr><th>الاسم</th><th>الرصيد</th><th>النوع</th><th>عدد الفواتير</th></tr></thead>
@@ -991,6 +1331,7 @@ body {{
 <thead><tr><th>الفاتورة</th><th>العميل</th><th>التاريخ</th><th>الإجمالي</th><th>المتبقي</th></tr></thead>
 <tbody>{open_rows(open_customers) or '<tr><td colspan="5">لا توجد فواتير بيع مفتوحة.</td></tr>'}</tbody>
 </table>
+{aging_metrics(supplier_aging)}
 <div class="doc-title" style="margin:16px 0 6px">الموردون</div>
 <table>
 <thead><tr><th>الاسم</th><th>الرصيد</th><th>النوع</th><th>عدد الفواتير</th></tr></thead>
@@ -1004,7 +1345,7 @@ body {{
 """
         return self._shell("الذمم", "ذمم العملاء والموردين", body)
 
-    def cash_report_html(self, report: dict, *, date_from: str | None, date_to: str | None) -> str:
+    def cash_report_html(self, report: dict, *, outlook: dict | None = None, date_from: str | None, date_to: str | None) -> str:
         """Printable cash-movement report -- mirrors ReportsCenter._render_cash."""
         rows = "".join(
             f"<tr><td>{self._e(row['entry_date'])}</td>"
@@ -1021,6 +1362,14 @@ body {{
   <div class="metric"><small>المدفوعات</small><strong class="money">{self._money(report['payments'])}</strong></div>
   <div class="metric"><small>الرصيد الختامي</small><strong class="money">{self._money(report['closing_balance'])}</strong></div>
 </div>
+{(
+    '<div class="doc-title">سيناريو السيولة (استقراء تاريخي، غير مضمون)</div><div class="grid">'
+    + ''.join(
+        f"<div class='metric'><small>بعد {int(row['days'])} يوم</small><strong class='money'>{self._money(row['balance'])}</strong></div>"
+        for row in outlook['projections']
+    )
+    + '</div>'
+) if outlook else ''}
 <table>
 <thead><tr><th>التاريخ</th><th>البيان</th><th>قبض</th><th>صرف</th><th>الرصيد</th></tr></thead>
 <tbody>{rows or '<tr><td colspan="5">لا توجد حركات صندوق في الفترة.</td></tr>'}</tbody>
@@ -1028,7 +1377,7 @@ body {{
 """
         return self._shell("الصندوق", "حركة الصندوق", body)
 
-    def forecast_report_html(self, *, sales: dict, purchases: dict, date_from: str | None, date_to: str | None) -> str:
+    def forecast_report_html(self, *, sales: dict, purchases: dict, accuracy: dict | None = None, date_from: str | None, date_to: str | None) -> str:
         """Printable seasonal-forecast report -- mirrors ReportsCenter._render_forecast."""
         from nano_offline.services.forecast_service import MONTH_NAMES_AR
 
@@ -1068,6 +1417,10 @@ body {{
 
         body = f"""
 <div class="meta-row"><span>الفترة: <b>{self._e(self._period_label(date_from, date_to))}</b></span></div>
+{(
+    f"<div class='meta-row'>اختبار رجعي لمتوسط 6 أشهر على {int(accuracy['sample_months'])} أشهر: "
+    f"WAPE {float(accuracy['wape_percent']):.1f}% — لا يعد ضمانًا للتوقع.</div>"
+) if accuracy and not accuracy.get('insufficient') else ''}
 {direction_section("توقعات المبيعات", sales)}
 {direction_section("توقعات المشتريات", purchases)}
 """

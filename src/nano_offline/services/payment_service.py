@@ -4,6 +4,7 @@ from datetime import date
 
 from nano_offline.core.database import Database
 from nano_offline.core import currency
+from nano_offline.core import event_bus
 from nano_offline.core import money
 from nano_offline.services.accounting_rebuilder import AccountingRebuilder, EPSILON
 
@@ -14,27 +15,51 @@ class PaymentService:
     def __init__(self, db: Database):
         self.db = db
 
+    def payment_source(self, payment_id: int) -> dict | None:
+        """Return ``{"source_type", "source_id"}`` for a payment row, or None.
+
+        Used by the ledger drill-down to tell a real voucher from an invoice's
+        own derived initial payment (whose id lives in a different id space).
+        """
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT source_type, source_id FROM payments WHERE id=?", (int(payment_id),)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def _display_amount(self, value: float | int | None) -> str:
         """Format a stored USD amount for user-facing messages, in the currently displayed currency."""
         with self.db.connect() as conn:
             settings = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key,value FROM settings").fetchall()}
         return currency.format_amount(value, settings)
 
-    def list_vouchers(self, limit: int = 300) -> list[dict]:
+    def count_vouchers(self) -> int:
+        with self.db.connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM vouchers").fetchone()[0])
+
+    def list_vouchers(self, limit: int = 300, offset: int = 0, *, cashbox_id: int | None = None) -> list[dict]:
+        where = ""
+        params: list = []
+        if cashbox_id is not None:
+            where = "WHERE p.cashbox_id = ?"
+            params.append(int(cashbox_id))
         with self.db.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT v.*, c.name AS customer_name, s.name AS supplier_name,
-                       p.id AS payment_id,
+                       p.id AS payment_id, p.cashbox_id AS cashbox_id,
+                       p.payment_exchange_rate AS payment_exchange_rate,
+                       p.payment_currency_code AS payment_currency_code,
                        COALESCE((SELECT SUM(pa.amount) FROM payment_allocations pa WHERE pa.payment_id=p.id),0) AS allocated_amount
                 FROM vouchers v
                 LEFT JOIN customers c ON c.id=v.customer_id
                 LEFT JOIN suppliers s ON s.id=v.supplier_id
                 LEFT JOIN payments p ON p.source_type='voucher' AND p.source_id=v.id
+                {where}
                 ORDER BY v.voucher_date DESC, v.id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (max(1, int(limit)),),
+                [*params, max(1, int(limit)), max(0, int(offset))],
             ).fetchall()
             result = [dict(r) for r in rows]
         for row in result:
@@ -91,8 +116,16 @@ class PaymentService:
         notes: str | None = None,
         allocation_mode: str = "oldest",
         allocations: dict[int, float] | None = None,
+        cashbox_id: int | None = None,
     ) -> int:
         with self.db.transaction() as conn:
+            if cashbox_id is None:
+                _box = conn.execute(
+                    "SELECT id FROM cashboxes WHERE is_default=1 ORDER BY id LIMIT 1"
+                ).fetchone()
+                cashbox_id = int(_box["id"]) if _box is not None else 1
+            else:
+                cashbox_id = int(cashbox_id)
             direction, customer_id, supplier_id = self._validate_party(
                 conn, voucher_type, customer_id, supplier_id
             )
@@ -113,36 +146,52 @@ class PaymentService:
                 str(r["key"]): str(r["value"])
                 for r in conn.execute("SELECT key,value FROM settings").fetchall()
             }
+            # A party with a fixed dealing currency settles in that currency.
+            party_currency_code = ""
+            party_table = "customers" if customer_id else ("suppliers" if supplier_id else None)
+            party_id = customer_id or supplier_id
+            if party_table and party_id:
+                try:
+                    row = conn.execute(f"SELECT currency FROM {party_table} WHERE id=?", (party_id,)).fetchone()
+                    party_currency_code = str((row["currency"] if row is not None else "") or "").strip().upper()
+                except Exception:
+                    party_currency_code = ""
+            snapshot_code = currency.party_currency(settings, party_currency_code)
             pcur = conn.execute(
                 """INSERT INTO payments(
                        customer_id,supplier_id,direction,amount,payment_date,reference,notes,source_type,source_id,
-                       payment_exchange_rate,payment_currency_code,payment_currency_symbol
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       payment_exchange_rate,payment_currency_code,payment_currency_symbol,cashbox_id
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     customer_id, supplier_id, direction, amount_value, vdate,
                     (reference or "").strip() or None,
                     self._payment_note(voucher_type, notes),
                     "voucher", voucher_id,
-                    currency.get_effective_rate(settings),
-                    currency.get_display_currency(settings),
-                    currency.get_display_symbol(settings),
+                    currency.effective_rate_for(settings, snapshot_code),
+                    snapshot_code,
+                    currency.symbol_for(settings, snapshot_code),
+                    cashbox_id,
                 ),
             )
+            payment_id = int(pcur.lastrowid)
             self._apply_allocations(
                 conn,
-                payment_id=int(pcur.lastrowid),
+                payment_id=payment_id,
                 voucher_type=voucher_type,
                 party_id=int(customer_id or supplier_id),
                 amount=amount_value,
                 allocation_mode=allocation_mode,
                 allocations=allocations,
             )
-            AccountingRebuilder.rebuild(conn, inventory=False)
+            # Incremental: post only this cash movement's ledger/balance and
+            # refresh paid amounts for the invoices it allocated to.
+            AccountingRebuilder.post_payment(conn, payment_id)
             conn.execute(
                 "INSERT INTO audit_log(action,entity_type,entity_id,details) VALUES('create','voucher',?,?)",
                 (voucher_id, f"{voucher_type}:{amount_value}"),
             )
-            return voucher_id
+        event_bus.publish(event_bus.VOUCHER_CREATED, {"voucher_id": voucher_id, "voucher_type": voucher_type, "amount": amount_value})
+        return voucher_id
 
     def update_voucher(
         self,
@@ -157,11 +206,13 @@ class PaymentService:
         notes: str | None = None,
         allocation_mode: str = "oldest",
         allocations: dict[int, float] | None = None,
+        cashbox_id: int | None = None,
     ) -> None:
         with self.db.transaction() as conn:
             old = conn.execute("SELECT * FROM vouchers WHERE id=?", (voucher_id,)).fetchone()
             if old is None:
                 raise ValueError("السند غير موجود")
+            before = self._snapshot(conn, voucher_id)
             direction, customer_id, supplier_id = self._validate_party(
                 conn, voucher_type, customer_id, supplier_id
             )
@@ -187,16 +238,23 @@ class PaymentService:
             )
             conn.execute(
                 """UPDATE payments
-                   SET customer_id=?,supplier_id=?,direction=?,amount=?,payment_date=?,reference=?,notes=?
+                   SET customer_id=?,supplier_id=?,direction=?,amount=?,payment_date=?,reference=?,notes=?,cashbox_id=?
                    WHERE id=?""",
                 (
                     customer_id, supplier_id, direction, amount_value, vdate,
                     (reference or "").strip() or None,
                     self._payment_note(voucher_type, notes),
+                    int(cashbox_id) if cashbox_id is not None else payment["cashbox_id"],
                     payment["id"],
                 ),
             )
+            old_payment = dict(payment)
+            old_invoice_ids = [r[0] for r in conn.execute(
+                "SELECT DISTINCT invoice_id FROM payment_allocations WHERE payment_id=?",
+                (payment["id"],),
+            ).fetchall()]
             conn.execute("DELETE FROM payment_allocations WHERE payment_id=?", (payment["id"],))
+            AccountingRebuilder.remove_payment(conn, old_payment, old_invoice_ids)
             self._apply_allocations(
                 conn,
                 payment_id=int(payment["id"]),
@@ -206,24 +264,63 @@ class PaymentService:
                 allocation_mode=allocation_mode,
                 allocations=allocations,
             )
-            AccountingRebuilder.rebuild(conn, inventory=False)
+            AccountingRebuilder.post_payment(conn, int(payment["id"]))
             conn.execute(
                 "INSERT INTO audit_log(action,entity_type,entity_id,details) VALUES('update','voucher',?,?)",
                 (voucher_id, f"{old['voucher_type']}:{old['amount']} -> {voucher_type}:{amount_value}"),
             )
+            after = self._snapshot(conn, voucher_id)
+        event_bus.publish(event_bus.VOUCHER_UPDATED, {"voucher_id": voucher_id, "voucher_type": voucher_type, "amount": amount_value, "before": before, "after": after})
 
     def delete_voucher(self, voucher_id: int) -> None:
         with self.db.transaction() as conn:
             old = conn.execute("SELECT * FROM vouchers WHERE id=?", (voucher_id,)).fetchone()
             if old is None:
                 raise ValueError("السند غير موجود")
+            before = self._snapshot(conn, voucher_id)
+            payment_row = conn.execute(
+                "SELECT * FROM payments WHERE source_type='voucher' AND source_id=?", (voucher_id,)
+            ).fetchone()
+            invoice_ids = [r[0] for r in conn.execute(
+                "SELECT DISTINCT pa.invoice_id FROM payment_allocations pa "
+                "JOIN payments p ON p.id=pa.payment_id WHERE p.source_type='voucher' AND p.source_id=?",
+                (voucher_id,),
+            ).fetchall()] if payment_row is not None else []
+            payment_snapshot = dict(payment_row) if payment_row is not None else None
             conn.execute("DELETE FROM payments WHERE source_type='voucher' AND source_id=?", (voucher_id,))
             conn.execute("DELETE FROM vouchers WHERE id=?", (voucher_id,))
-            AccountingRebuilder.rebuild(conn, inventory=False)
+            AccountingRebuilder.remove_payment(conn, payment_snapshot, invoice_ids)
             conn.execute(
                 "INSERT INTO audit_log(action,entity_type,entity_id,details) VALUES('delete','voucher',?,?)",
                 (voucher_id, f"{old['voucher_type']}:{old['amount']}"),
             )
+        event_bus.publish(event_bus.VOUCHER_DELETED, {"voucher_id": voucher_id, "voucher_type": old["voucher_type"], "before": before})
+
+    @staticmethod
+    def _snapshot(conn, voucher_id: int) -> dict | None:
+        """A serialisable before/after image of a voucher (for undo/redo)."""
+        row = conn.execute("SELECT * FROM vouchers WHERE id=?", (voucher_id,)).fetchone()
+        if row is None:
+            return None
+        payment = conn.execute(
+            "SELECT id FROM payments WHERE source_type='voucher' AND source_id=?", (voucher_id,)
+        ).fetchone()
+        allocations: dict[int, float] = {}
+        if payment is not None:
+            for alloc in conn.execute(
+                "SELECT invoice_id, amount FROM payment_allocations WHERE payment_id=?", (payment["id"],)
+            ).fetchall():
+                allocations[int(alloc["invoice_id"])] = float(alloc["amount"])
+        return {
+            "voucher_type": row["voucher_type"],
+            "amount": float(row["amount"] or 0),
+            "customer_id": row["customer_id"],
+            "supplier_id": row["supplier_id"],
+            "voucher_date": row["voucher_date"],
+            "reference": row["reference"],
+            "notes": row["notes"],
+            "allocations": allocations,
+        }
 
     def register_invoice_payment(
         self,
@@ -233,6 +330,7 @@ class PaymentService:
         payment_date: str | None = None,
         reference: str | None = None,
         notes: str | None = None,
+        cashbox_id: int | None = None,
     ) -> int:
         with self.db.connect() as conn:
             inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
@@ -253,6 +351,7 @@ class PaymentService:
             notes=notes,
             allocation_mode="manual",
             allocations={invoice_id: float(amount)},
+            cashbox_id=cashbox_id,
             **kwargs,
         )
 

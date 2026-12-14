@@ -397,6 +397,60 @@ def qr_matrix(text: str, *, level: str = "M") -> list[list[bool]]:
     return _encode_matrix(data, version, level)
 
 
+def qr_png_bytes(
+    text: str,
+    *,
+    size: int = 240,
+    level: str = "M",
+    quiet_zone: int = 4,
+    dark: tuple[int, int, int] = (15, 23, 42),
+    light: tuple[int, int, int] = (255, 255, 255),
+) -> bytes:
+    """Render ``text`` as an 8-bit RGB PNG (no third-party encoder).
+
+    Used for the Telegram activation QR: Flet's Image renders PNG/JPEG from
+    ``src_base64`` reliably, whereas SVG support is not guaranteed.
+    """
+    import struct
+    import zlib
+
+    matrix = qr_matrix(text, level=level)
+    n = len(matrix)
+    total = n + quiet_zone * 2
+    scale = max(1, size // total)
+    px = total * scale
+
+    raw = bytearray()
+    for y in range(px):
+        raw.append(0)  # PNG per-row filter: none
+        r = y // scale - quiet_zone
+        row_ok = 0 <= r < n
+        for x in range(px):
+            c = x // scale - quiet_zone
+            is_dark = row_ok and 0 <= c < n and matrix[r][c]
+            raw.extend(dark if is_dark else light)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(
+            ">I", zlib.crc32(tag + data) & 0xFFFFFFFF
+        )
+
+    header = struct.pack(">IIBBBBB", px, px, 8, 2, 0, 0, 0)  # RGB, 8-bit
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def qr_png_base64(text: str, **kwargs) -> str:
+    """``qr_png_bytes`` encoded as base64 for ``ft.Image(src_base64=...)``."""
+    import base64
+
+    return base64.b64encode(qr_png_bytes(text, **kwargs)).decode("ascii")
+
+
 def qr_svg(text: str, *, size: int = 220, level: str = "M", quiet_zone: int = 4, dark: str = "#0F172A") -> str:
     """Render ``text`` as a standalone QR Code SVG string sized to ``size``x``size``."""
     matrix = qr_matrix(text, level=level)
@@ -418,4 +472,4 @@ def qr_svg(text: str, *, size: int = 220, level: str = "M", quiet_zone: int = 4,
     )
 
 
-__all__ = ["qr_svg", "qr_matrix"]
+__all__ = ["qr_svg", "qr_matrix", "qr_png_bytes", "qr_png_base64"]

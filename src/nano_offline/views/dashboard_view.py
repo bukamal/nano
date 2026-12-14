@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timedelta
 from typing import Callable
 
 import flet as ft
 
-from nano_offline.core.theme import Colors, Radius, SEVERITY_STYLE, Shadow
+from nano_offline.core import branding
+from nano_offline.core.theme import Colors, Radius, SEVERITY_STYLE, Shadow, brand_gradient
 from nano_offline.core import currency
+from nano_offline.core import privacy
+from nano_offline.core.expiring import cached_insight
 from nano_offline.core.toast import toast
-from nano_offline.components import SelectAllTextField, new_form_sheet, render_form_sheet
+from nano_offline.components import SelectAllTextField, new_form_sheet, render_form_sheet, metric_row
+from nano_offline.components.print_profile import apply_print_profile, open_print_profile_dialog
+
+
+#: Advisory insights tolerate a couple of minutes of staleness; explicit
+#: invalidation (invalidate_insights) makes writes reflect immediately.
+INSIGHT_TTL = 120.0
 
 # Arabic weekday/month names for the header's live date line -- kept local
 # (rather than relying on locale-dependent strftime) so it renders correctly
@@ -32,6 +42,10 @@ _PERIOD_OPTIONS: list[tuple[str, str, int]] = [
 # NotificationService.Alert.entity_type. None (backup/license/insights
 # alerts have no single-entity target) falls back to the notifications panel.
 _ALERT_NAV = {"customer": "customers", "item": "items"}
+
+# Base key; per-user preference is stored as "<base>.<user_id>" when a
+# session exists, with the bare key as a shared fallback.
+DASHBOARD_KPIS_VISIBLE_KEY = "ui.dashboard_kpis_visible"
 
 
 class DashboardCenter:
@@ -83,8 +97,30 @@ class DashboardCenter:
     def _notify(self, text: str, kind: str | None = None, sound_kind: str | None = None) -> None:
         toast(self.page, text, kind=kind, sound_kind=sound_kind)
 
+    @staticmethod
+    def _flag_enabled(raw: str) -> bool:
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    def _kpi_pref_key(self) -> str:
+        """Per-user KPI preference key, with a shared fallback when no
+        authenticated session exists (tests/preview)."""
+        try:
+            session = self.ctx.auth.current()
+            user_id = getattr(session, "id", None) if session is not None else None
+            if user_id is not None:
+                return f"{DASHBOARD_KPIS_VISIBLE_KEY}.{int(user_id)}"
+        except Exception:
+            pass
+        return DASHBOARD_KPIS_VISIBLE_KEY
+
     def money(self, value) -> str:
-        return currency.format_amount(value, self.ctx.settings)
+        return privacy.money_ctx(value, self.ctx)
+
+    def display(self, value) -> str:
+        """Format an already-display-currency (historical) amount; mask in safe mode."""
+        if privacy.hidden(self.ctx):
+            return privacy.MASK_TEXT
+        return currency.format_display_value(value, self.ctx.settings)
 
     def _greeting_and_date(self) -> tuple[str, str, str]:
         """Return (greeting, subtitle line, icon name) for the header.
@@ -107,7 +143,7 @@ class DashboardCenter:
         else:
             greeting, icon = "مساء النور", ft.Icons.NIGHTLIGHT_ROUND
         company = (self.ctx.settings.get("company_name") or "").strip()
-        if company and company != "نانو":
+        if company and company != branding.DEFAULT_COMPANY_NAME:
             greeting = f"{greeting}، {company} 👋"
         today = now.date()
         weekday = _AR_WEEKDAYS[today.weekday()]
@@ -242,10 +278,10 @@ class DashboardCenter:
             if rate_value <= 0:
                 self._notify("سعر الصرف يجب أن يكون رقمًا أكبر من صفر", kind="error")
                 return
-            self.ctx.settings.set_many({currency.EXCHANGE_RATE_KEY: str(rate_value)})
+            currency.set_exchange_rate(self.ctx.settings, rate_value)
             close()
             self._notify("تم تحديث سعر الصرف — سيظهر في كل الشاشات والمستندات فورًا", kind="success", sound_kind="save")
-            self.show_center()
+            self._rerender_home()
 
         _refresh_preview()
         render_form_sheet(
@@ -277,7 +313,7 @@ class DashboardCenter:
             return
         if currency.get_display_currency(self.ctx.settings) == code:
             return
-        self.ctx.settings.set_many({currency.DISPLAY_CURRENCY_KEY: code})
+        currency.set_display_currency(self.ctx.settings, code)
         symbol = currency.get_display_symbol(self.ctx.settings)
         label = "الليرة السورية" if code == currency.DISPLAY_CURRENCY_SYP else "الدولار الأمريكي"
         self._notify(
@@ -285,6 +321,20 @@ class DashboardCenter:
             kind="success",
             sound_kind="save",
         )
+        self._rerender_home()
+
+    def _rerender_home(self) -> None:
+        """Refresh the current home instead of rendering the classic dashboard.
+
+        The classic dashboard is no longer the home (the units board is), so a
+        rate/currency change must not paint it into the shell content area.
+        """
+        if self.on_navigate is not None:
+            try:
+                self.on_navigate("dashboard")
+                return
+            except Exception:
+                pass
         self.show_center()
 
     def _rate_chip(self) -> ft.Container:
@@ -386,6 +436,18 @@ class DashboardCenter:
             shadow=Shadow.SM,
         )
 
+    def _hero_row(self, pulse_card) -> ft.ResponsiveRow:
+        """Equal-width hero cards, currency on the right in RTL."""
+        return ft.ResponsiveRow(
+            [
+                ft.Container(self._rate_chip(), col={"xs": 12, "md": 6}),
+                ft.Container(pulse_card, col={"xs": 12, "md": 6}),
+            ],
+            spacing=12,
+            run_spacing=12,
+            rtl=True,
+        )
+
     # -- decision of the day (smart assistant) ------------------------------
     def _decision_of_day_card(self, decision) -> ft.Container:
         """Hero card: the single most important next step for the owner."""
@@ -452,9 +514,12 @@ class DashboardCenter:
                     ft.Row(
                         [
                             ft.Container(
-                                ft.Icon(icon, size=22, color=color),
+                                ft.Icon(icon, size=22, color=Colors.WHITE),
                                 width=44, height=44, alignment=ft.alignment.center,
-                                bgcolor=Colors.WHITE, border_radius=14,
+                                bgcolor=color,
+                                gradient=brand_gradient() if severity == "info" else None,
+                                border_radius=14,
+                                shadow=Shadow.SM,
                             ),
                             ft.Column(
                                 [
@@ -885,13 +950,29 @@ class DashboardCenter:
         from nano_offline.components.text_field import SelectAllTextField
         from nano_offline.core import currency as currency_mod
 
-        book = self.ctx.cash_day_close.book_cash()
-        movement = self.ctx.cash_day_close.today_cash_movement()
-        last = self.ctx.cash_day_close.last_close()
+        from nano_offline.components import SearchSelect
+
+        _box_cb = {"fn": None}
+        _boxes = self.ctx.cashboxes.list_boxes(include_inactive=False)
+        _default_box = next((int(b["id"]) for b in _boxes if b.get("is_default")),
+                            (int(_boxes[0]["id"]) if _boxes else None))
+        cashbox_dd = SearchSelect(
+            label="الصندوق",
+            choices=[(str(b["id"]), b["name"]) for b in _boxes],
+            value=str(_default_box) if _default_box is not None else None,
+            allow_clear=False, dropdown=True,
+            on_change=lambda _e=None: (_box_cb["fn"]() if _box_cb["fn"] else None),
+        )
+        state = {
+            "box": _default_box,
+            "book": self.ctx.cash_day_close.book_cash(cashbox_id=_default_box),
+            "movement": self.ctx.cash_day_close.today_cash_movement(cashbox_id=_default_box),
+            "last": self.ctx.cash_day_close.last_close(cashbox_id=_default_box),
+        }
         sheet = new_form_sheet()
         counted_field = SelectAllTextField(
             label=currency_mod.amount_field_label("المبلغ المعدود في الصندوق", self.ctx.settings),
-            value=currency_mod.to_input_text(book, self.ctx.settings),
+            value=currency_mod.to_input_text(state["book"], self.ctx.settings),
             keyboard_type=ft.KeyboardType.NUMBER,
             prefix_icon=ft.Icons.PAYMENTS_OUTLINED,
         )
@@ -902,13 +983,13 @@ class DashboardCenter:
 
         def refresh_preview(_=None):
             try:
-                counted_disp = float((counted_field.value or "0").replace(",", "").strip() or 0)
+                _counted_disp = float((counted_field.value or "0").replace(",", "").strip() or 0)
                 counted_usd = currency_mod.parse_display_input(counted_field.value, self.ctx.settings)
             except Exception:
                 counted_usd = 0.0
-            var = counted_usd - book
+            var = counted_usd - state["book"]
             preview.value = (
-                f"دفتر الصندوق: {self.money(book)} · معدود: {self.money(counted_usd)} · "
+                f"دفتر الصندوق: {self.money(state['book'])} · معدود: {self.money(counted_usd)} · "
                 f"الفرق: {self.money(var)}"
             )
             preview.color = Colors.SUCCESS if abs(var) < 1e-6 else Colors.WARNING_DARK
@@ -918,6 +999,21 @@ class DashboardCenter:
                 pass
 
         counted_field.on_change = refresh_preview
+
+        def _on_box(_e=None):
+            box = int(cashbox_dd.value) if cashbox_dd.value else None
+            state["box"] = box
+            state["book"] = self.ctx.cash_day_close.book_cash(cashbox_id=box)
+            state["movement"] = self.ctx.cash_day_close.today_cash_movement(cashbox_id=box)
+            state["last"] = self.ctx.cash_day_close.last_close(cashbox_id=box)
+            counted_field.value = currency_mod.to_input_text(state["book"], self.ctx.settings)
+            refresh_preview()
+            try:
+                counted_field.update()
+            except Exception:
+                pass
+
+        _box_cb["fn"] = _on_box
         refresh_preview()
 
         def close(_=None):
@@ -927,7 +1023,7 @@ class DashboardCenter:
             if self.native_files is None:
                 return
             try:
-                movement = self.ctx.cash_day_close.today_cash_movement()
+                movement = self.ctx.cash_day_close.today_cash_movement(cashbox_id=state["box"])
                 today_sum = {}
                 try:
                     today_sum = self.ctx.dashboard.today_summary()
@@ -935,7 +1031,26 @@ class DashboardCenter:
                 except Exception:
                     today_sum = {}
                 html = self.ctx.documents.day_close_html(result, movement=movement, summary=today_sum)
-                self.page.run_task(self.native_files.print_html, html, name="nano-day-close")
+
+                async def print_selected(layout: str, width: int) -> None:
+                    try:
+                        await self.native_files.print_html(
+                            apply_print_profile(html, layout, width),
+                            name="nano-day-close",
+                            paper_layout=layout,
+                            roll_width_mm=width,
+                        )
+                    except Exception as exc:
+                        self._notify(f"تعذر طباعة التقرير: {exc}", kind="warning")
+
+                open_print_profile_dialog(
+                    self.page,
+                    self.ctx.settings,
+                    print_selected,
+                    surface="dashboard",
+                    native_files=self.native_files,
+                    preview_builder=lambda _layout, _width: html,
+                )
             except Exception as exc:
                 self._notify(f"تعذر طباعة التقرير: {exc}", kind="warning")
 
@@ -955,6 +1070,7 @@ class DashboardCenter:
                     counted_cash=counted_usd,
                     note=note_field.value or "",
                     post_adjustment=bool(adjust_switch.value),
+                    cashbox_id=state["box"],
                     username=getattr(session, "username", None) if session else None,
                     user_id=getattr(session, "id", None) if session else None,
                 )
@@ -970,12 +1086,19 @@ class DashboardCenter:
                     msg += " (مع تسوية)"
             self._notify(msg, kind="success", sound_kind="save")
             if print_after.value:
-                _print_close_report(result)
-            self.show_center()
+                async def print_after_close():
+                    await asyncio.sleep(0.12)
+                    _print_close_report(result)
+
+                self.page.run_task(print_after_close)
+            if self.on_navigate:
+                self.on_navigate("dashboard")
+            else:
+                self.show_center()
 
         last_line = ""
-        if last:
-            last_line = f"آخر إغلاق: {last.get('date') or '—'} · معدود {self.money(last.get('counted_cash'))}"
+        if state["last"]:
+            last_line = f"آخر إغلاق: {state['last'].get('date') or '—'} · معدود {self.money(state['last'].get('counted_cash'))}"
 
         render_form_sheet(
             self.page,
@@ -983,10 +1106,11 @@ class DashboardCenter:
             title="إغلاق يوم الصندوق",
             fields=[
                 ft.Text(
-                    f"حركة اليوم — وارد: {self.money(movement['inflow'])} · صادر: {self.money(movement['outflow'])}",
+                    f"حركة اليوم — وارد: {self.money(state['movement']['inflow'])} · صادر: {self.money(state['movement']['outflow'])}",
                     size=12, color=Colors.TEXT_SECONDARY,
                 ),
-                ft.Text(f"رصيد الدفتر الآن: {self.money(book)}", size=13, weight=ft.FontWeight.BOLD),
+                ft.Text(f"رصيد الدفتر الآن: {self.money(state['book'])}", size=13, weight=ft.FontWeight.BOLD),
+                cashbox_dd,
                 counted_field,
                 preview,
                 adjust_switch,
@@ -1000,6 +1124,65 @@ class DashboardCenter:
             save_icon=ft.Icons.LOCK_CLOCK_OUTLINED,
         )
         self.page.open(sheet)
+
+    def day_close_card(self) -> ft.Container:
+        """A dashboard shortcut that reflects the current cash-close state."""
+        book_cash = self.ctx.cash_day_close.book_cash()
+        last_close = self.ctx.cash_day_close.last_close()
+        closed_today = bool(last_close and last_close.get("date") == date.today().isoformat())
+        if closed_today:
+            closed_at = str(last_close.get("closed_at") or "")
+            close_time = closed_at.rsplit("T", 1)[-1][:5] if "T" in closed_at else ""
+            status = f"آخر إغلاق اليوم: {close_time}" if close_time else "تم تسجيل إغلاق اليوم"
+            action_label = "تحديث الإغلاق"
+        else:
+            status = "راجع النقد الفعلي قبل إنهاء اليوم"
+            action_label = "إغلاق الصندوق"
+        # NOTE: no wrap=True on this Row. Flutter's Wrap (what a wrapping
+        # ft.Row renders as) cannot host Expanded/Flexible children, and the
+        # Column below uses expand=True -- combining the two crashes the
+        # render into a silent gray box (same bug class as reports_view.py's
+        # export bar and components/segmented_toggle.py).
+        return ft.Container(
+            ft.Row(
+                [
+                    ft.Container(
+                        ft.Icon(ft.Icons.LOCK_CLOCK_OUTLINED, size=22, color=Colors.PRIMARY),
+                        width=48,
+                        height=48,
+                        alignment=ft.alignment.center,
+                        bgcolor=Colors.PRIMARY_BG,
+                        border_radius=Radius.MD,
+                    ),
+                    ft.Column(
+                        [
+                            ft.Text("إغلاق صندوق اليوم", size=14, weight=ft.FontWeight.BOLD),
+                            ft.Text(status, size=11, color=Colors.TEXT_SECONDARY),
+                            ft.Text(f"رصيد الدفتر: {self.money(book_cash)}", size=11, color=Colors.TEXT_MUTED),
+                            ft.Text(
+                                f"آخر عدّ: {self.money(last_close.get('counted_cash') or 0)}",
+                                size=11,
+                                color=Colors.TEXT_MUTED,
+                            ) if closed_today else ft.Container(height=0),
+                        ],
+                        spacing=3,
+                        expand=True,
+                    ),
+                    ft.FilledButton(
+                        action_label,
+                        icon=ft.Icons.ARROW_FORWARD_ROUNDED,
+                        on_click=self._open_day_close,
+                    ),
+                ],
+                spacing=12,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=14,
+            bgcolor=Colors.WHITE,
+            border=ft.border.all(1, Colors.PRIMARY_BORDER if closed_today else Colors.BORDER),
+            border_radius=Radius.LG,
+            shadow=Shadow.SM,
+        )
 
     def _weekly_owner_card(self, data: dict) -> ft.Container:
         change = data.get("sales_change_pct")
@@ -1021,41 +1204,25 @@ class DashboardCenter:
                         ],
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    ft.ResponsiveRow(
-                        [
-                            ft.Container(
-                                ft.Column([
-                                    ft.Text("المبيعات", size=10, color=Colors.TEXT_SECONDARY),
-                                    ft.Text(self.money(data.get("sales")), size=14, weight=ft.FontWeight.BOLD),
-                                    ft.Text(change_text, size=10, color=change_color),
-                                ], spacing=2),
-                                col={"xs": 6, "md": 3},
-                            ),
-                            ft.Container(
-                                ft.Column([
-                                    ft.Text("ربح تقريبي", size=10, color=Colors.TEXT_SECONDARY),
-                                    ft.Text(self.money(data.get("approx_profit")), size=14, weight=ft.FontWeight.BOLD),
-                                ], spacing=2),
-                                col={"xs": 6, "md": 3},
-                            ),
-                            ft.Container(
-                                ft.Column([
-                                    ft.Text("ذمم العملاء", size=10, color=Colors.TEXT_SECONDARY),
-                                    ft.Text(self.money(data.get("receivables")), size=14, weight=ft.FontWeight.BOLD),
-                                ], spacing=2),
-                                col={"xs": 6, "md": 3},
-                            ),
-                            ft.Container(
-                                ft.Column([
-                                    ft.Text("مخزون منخفض", size=10, color=Colors.TEXT_SECONDARY),
-                                    ft.Text(str(int(data.get("low_stock_count") or 0)), size=14, weight=ft.FontWeight.BOLD),
-                                ], spacing=2),
-                                col={"xs": 6, "md": 3},
-                            ),
-                        ],
-                        spacing=8,
-                        run_spacing=8,
-                    ),
+                    metric_row([
+                        ft.Column([
+                            ft.Text("المبيعات", size=10, color=Colors.TEXT_SECONDARY),
+                            ft.Text(self.display(data.get("sales_display", data.get("sales"))), size=14, weight=ft.FontWeight.BOLD),
+                            ft.Text(change_text, size=10, color=change_color),
+                        ], spacing=2),
+                        ft.Column([
+                            ft.Text("ربح تقريبي", size=10, color=Colors.TEXT_SECONDARY),
+                            ft.Text(self.display(data.get("approx_profit_display", data.get("approx_profit"))), size=14, weight=ft.FontWeight.BOLD),
+                        ], spacing=2),
+                        ft.Column([
+                            ft.Text("ذمم العملاء", size=10, color=Colors.TEXT_SECONDARY),
+                            ft.Text(self.display(data.get("receivables_display", data.get("receivables"))), size=14, weight=ft.FontWeight.BOLD),
+                        ], spacing=2),
+                        ft.Column([
+                            ft.Text("مخزون منخفض", size=10, color=Colors.TEXT_SECONDARY),
+                            ft.Text(str(int(data.get("low_stock_count") or 0)), size=14, weight=ft.FontWeight.BOLD),
+                        ], spacing=2),
+                    ], spacing=8),
                 ],
                 spacing=10,
             ),
@@ -1067,7 +1234,13 @@ class DashboardCenter:
         )
 
     def show_center(self) -> None:
-        self._set_header("لوحة التحكم", "نظرة عامة على أداء عملك")
+        # The welcome phrase now lives inside the dashboard's own top
+        # container (the shell header) instead of a separate pinned row, so
+        # the page body opens straight into the content.
+        greeting, date_line, _greeting_icon = self._greeting_and_date()
+        self._set_header(greeting, f"نظرة عامة على أداء عملك · {date_line}")
+        kpi_pref_key = self._kpi_pref_key()
+        kpis_visible = {"v": self._flag_enabled(self.ctx.settings.get(kpi_pref_key, "true"))}
         summary = self.ctx.dashboard.summary()
         invoices = self.ctx.invoices.list_invoices(limit=100)
         recent = invoices[:5]
@@ -1088,24 +1261,29 @@ class DashboardCenter:
 
         sparkline = self.ctx.dashboard.sales_trend(14)
 
-        # -- smart alerts (same rules engine behind the notifications bell,
-        # recomputed live -- see NotificationService.generate_alerts) -----
+        # -- smart alerts (same rules engine behind the notifications bell)
+        # and the advisory insights below are the expensive part of this
+        # screen (>1s of rules+SQLite on a mid-size shop, measured). They
+        # are cached for a short window so tab switches back to the
+        # dashboard don't re-pay that cost; KPIs/statements above stay
+        # uncached, and data-changing flows call invalidate_insights() so
+        # fresh advice appears right after a sale/voucher/expense.
         try:
-            smart_alerts = self.ctx.notifications.generate_alerts()
+            smart_alerts = cached_insight("alerts", INSIGHT_TTL, self.ctx.notifications.generate_alerts)
         except Exception:
             smart_alerts = []
         try:
-            decisions = self.ctx.smart_assistant.decisions(limit=8)
-            decision_today = self.ctx.smart_assistant.decision_of_the_day()
+            decisions = cached_insight("decisions", INSIGHT_TTL, lambda: self.ctx.smart_assistant.decisions(limit=8))
+            decision_today = cached_insight("decision_today", INSIGHT_TTL, self.ctx.smart_assistant.decision_of_the_day)
         except Exception:
             decisions = []
             decision_today = None
         try:
-            owner_pulse = self.ctx.owner_pulse.generate()
+            owner_pulse = cached_insight("owner_pulse", INSIGHT_TTL, self.ctx.owner_pulse.generate)
         except Exception:
             owner_pulse = None
         try:
-            weekly = self.ctx.dashboard.weekly_owner_summary()
+            weekly = cached_insight("weekly_owner", INSIGHT_TTL, self.ctx.dashboard.weekly_owner_summary)
         except Exception:
             weekly = None
 
@@ -1172,8 +1350,6 @@ class DashboardCenter:
             recent_cards.append(ft.Container(ft.Text("لا توجد فواتير بعد", color=Colors.TEXT_SECONDARY, size=12), padding=12))
 
         alerts_controls: list[ft.Control] = [self._alert_card(a) for a in smart_alerts[:5]]
-        if not alerts_controls:
-            alerts_controls.append(ft.Container(ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE_OUTLINE, color=Colors.SUCCESS), ft.Text("لا توجد تنبيهات مهمة حاليًا", size=12)]), padding=12, bgcolor=Colors.SUCCESS_BG, border_radius=14))
 
         best_seller_rows: list[ft.Control] = [self._best_seller_row(r, i + 1) for i, r in enumerate(best_sellers) if float(r.get("revenue") or 0) > 0]
         if not best_seller_rows:
@@ -1184,47 +1360,14 @@ class DashboardCenter:
             restock_rows.append(ft.Text("لا توجد أصناف مرشحة لإعادة الطلب حاليًا", size=11, color=Colors.TEXT_FAINT))
 
         period_label = next(l for k, l, _d in _PERIOD_OPTIONS if k == self._period)
-        greeting, date_line, greeting_icon = self._greeting_and_date()
 
-        # Greeting/date + live currency rate stay pinned above the scroll --
-        # everything else (KPIs, quick actions, alerts, lists...) lives in
-        # the nested scrollable Column below so this row is always visible,
-        # instead of disappearing the moment the user scrolls past it.
-        pinned_header = ft.Container(
-            ft.ResponsiveRow(
-                [
-                    ft.Container(
-                        ft.Row(
-                            [
-                                ft.Container(
-                                    ft.Icon(greeting_icon, size=20, color=Colors.PRIMARY),
-                                    width=40, height=40, alignment=ft.alignment.center,
-                                    bgcolor=Colors.PRIMARY_BG, border_radius=13,
-                                ),
-                                ft.Column(
-                                    [
-                                        ft.Text(greeting, size=17, weight=ft.FontWeight.BOLD, color=Colors.TEXT_PRIMARY),
-                                        ft.Text(date_line, size=11, color=Colors.TEXT_FAINT),
-                                    ],
-                                    spacing=2, tight=True,
-                                ),
-                            ],
-                            spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        col={"xs": 12, "md": 7},
-                    ),
-                    ft.Container(self._rate_chip(), col={"xs": 12, "md": 5}),
-                ],
-                spacing=10, run_spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            padding=ft.padding.only(bottom=14),
-        )
-
-        # Owner Pulse (priority #1) — richer narrative card; falls back to
-        # the classic "decision of the day" if pulse generation fails.
+        # ---- Owner Pulse (hero) ------------------------------------------
+        # Priority #1: the richer narrative card, falling back to the classic
+        # "decision of the day" card when pulse generation is unavailable.
         pulse_card = ft.Container()
         if owner_pulse is not None:
             from nano_offline.components.owner_pulse_card import build_owner_pulse_card
+
             def _on_pulse_action(decision):
                 kind = getattr(decision, "kind", None)
                 target = getattr(decision, "action_target", None)
@@ -1238,9 +1381,11 @@ class DashboardCenter:
                     self.on_navigate(target)
                 elif self.on_open_notifications:
                     self.on_open_notifications()
+
             def _on_crisis():
                 if self.on_navigate:
                     self.on_navigate("admin")
+
             pulse_card = build_owner_pulse_card(
                 owner_pulse,
                 money_fmt=self.money,
@@ -1250,325 +1395,213 @@ class DashboardCenter:
         elif decision_today is not None:
             pulse_card = self._decision_of_day_card(decision_today)
 
+        # Hero row: display-currency control beside Owner Pulse. The row is
+        # explicitly RTL, so the first child sits on the right -- the
+        # currency card the user asked for, with Owner Pulse on the left.
+        # Both cards share the same column width (6/12 on desktop).
+        hero_row = self._hero_row(pulse_card)
 
-        # Quick command bar + voice mic (hook in core.voice_command)
-        from nano_offline.core import voice_command as voice_cmd
-
-        cmd_field = ft.TextField(
-            hint_text="أمر سريع أو اضغط الميكروفون: بيع سريع، جرد، كم باقي السكر…",
-            dense=True,
-            text_size=13,
-            border_radius=14,
-            filled=True,
-            expand=True,
-            on_submit=lambda e: None,
-        )
-        cmd_feedback = ft.Text("", size=11, color=Colors.TEXT_SECONDARY)
-        mic_icon = ft.Icon(ft.Icons.MIC_NONE_ROUNDED, size=20, color=Colors.WHITE)
-        mic_btn = ft.Container(
-            mic_icon,
-            width=42, height=42, alignment=ft.alignment.center,
-            bgcolor=Colors.PRIMARY, border_radius=12, ink=True,
-        )
-        listening = {"on": False, "session": False}
-
-        def run_command(_e=None, raw_override: str | None = None):
-            raw = (raw_override if raw_override is not None else (cmd_field.value or "")).strip()
-            if not raw:
-                return
-            try:
-                result = self.ctx.quick_commands.parse(raw)
-            except Exception as exc:
-                cmd_feedback.value = str(exc)
-                cmd_feedback.color = Colors.DANGER
-                self.page.update()
-                return
-            cmd_feedback.value = result.message or ""
-            cmd_feedback.color = Colors.SUCCESS if result.ok else Colors.WARNING
-            if result.action == "voice_stop":
-                listening["session"] = False
-                listening["on"] = False
-                voice_cmd.cancel()
-                _set_listening(False)
-                cmd_feedback.value = "انتهت الجلسة الصوتية"
-                cmd_feedback.color = Colors.TEXT_SECONDARY
-                self.page.update()
-                return
-            if result.action in ("pos_add", "pos_pay", "pos_clear"):
-                try:
-                    setattr(self.ctx, "_pending_voice_command", result)
-                except Exception:
-                    pass
-                if self.on_navigate:
-                    self.on_navigate("pos")
-            elif result.action == "navigate" and result.target and self.on_navigate:
-                self.on_navigate(result.target)
-            elif result.action == "crisis_on":
-                self.ctx.crisis_mode.activate(freeze_current_rate=True)
-                self._notify("تم تفعيل وضع الطوارئ", kind="warning", sound_kind="warning")
-                self.show_center()
-                return
-            elif result.action == "crisis_off":
-                self.ctx.crisis_mode.deactivate()
-                self._notify("تم إلغاء وضع الطوارئ", kind="success")
-                self.show_center()
-                return
-            elif result.action == "query":
-                self._notify(result.message or "", kind="info")
-            cmd_field.value = ""
-            self.page.update()
-
-        def _set_listening(active: bool):
-            listening["on"] = active
-            if active:
-                mic_icon.name = ft.Icons.MIC_ROUNDED
-                mic_btn.bgcolor = Colors.DANGER
-                cmd_feedback.value = "يستمع… تحدّث الآن"
-                cmd_feedback.color = Colors.DANGER
-            else:
-                mic_icon.name = ft.Icons.MIC_NONE_ROUNDED
-                mic_btn.bgcolor = Colors.PRIMARY
-            self.page.update()
-
-        def on_voice_final(text: str):
-            _set_listening(False)
-            text = (text or "").strip()
-            if not text:
-                cmd_feedback.value = "لم يُلتقط كلام واضح"
-                cmd_feedback.color = Colors.WARNING
-                self.page.update()
-                return
-            cmd_field.value = text
-            cmd_feedback.value = f"صوت: {text}"
-            cmd_feedback.color = Colors.PRIMARY
-            self.page.update()
-            run_command(raw_override=text)
-            # Continuous session: keep listening for the next command
-            if listening.get("session") and not listening.get("on"):
-                def _continue(_=None):
-                    if listening.get("session"):
-                        toggle_voice_listen_only()
-                try:
-                    self.page.run_task  # existence check
-                except Exception:
-                    pass
-                # brief pause so TTS/UI settles
-                import threading
-                threading.Timer(0.6, _continue).start()
-
-        def on_voice_error(msg: str):
-            _set_listening(False)
-            cmd_feedback.value = msg
-            cmd_feedback.color = Colors.WARNING
-            self.page.update()
-            # In session mode, retry listen after a soft error (no match / timeout)
-            soft = any(x in (msg or "") for x in ("لم يُلتقط", "لم يُفهم", "انتهى وقت", "NO_MATCH", "SPEECH_TIMEOUT", "timeout"))
-            if listening.get("session") and soft:
-                import threading
-                threading.Timer(0.8, toggle_voice_listen_only).start()
-
-        def on_voice_partial(text: str):
-            if text:
-                cmd_field.value = text
-                cmd_feedback.value = "يستمع…"
-                self.page.update()
-
-        def _start_listen():
-            _set_listening(True)
-            try:
-                # Auto-register the Android native STT engine. (The former
-                # WebSpeechVoiceEngine branch was removed: flet 0.28.3's Page
-                # has no run_javascript, so browser STT could never return
-                # results — see core/voice_command.py removal note.)
-                try:
-                    from nano_offline.core.voice_command import AndroidNativeVoiceEngine, get_engine
-                    nf = getattr(self, "native_files", None)
-                    if nf is not None and not isinstance(get_engine(), AndroidNativeVoiceEngine):
-                        voice_cmd.set_engine(AndroidNativeVoiceEngine(nf, page=self.page))
-                except Exception:
-                    pass
-                voice_cmd.listen_once(
-                    language="ar-SY",
-                    on_partial=on_voice_partial,
-                    on_final=on_voice_final,
-                    on_error=on_voice_error,
-                    timeout_sec=8.0,
-                )
-            except Exception as exc:
-                on_voice_error(str(exc))
-
-        def toggle_voice_listen_only():
-            if listening["on"]:
-                return
-            _start_listen()
-
-        def toggle_voice(_e=None):
-            # Long-press style session: first tap starts a continuous voice
-            # "call"; second tap (while listening or in session) ends it.
-            if listening["on"] or listening.get("session"):
-                listening["session"] = False
-                voice_cmd.cancel()
-                _set_listening(False)
-                cmd_feedback.value = "انتهت الجلسة الصوتية — قل «إيقاف» أو اضغط الميكروفون"
-                cmd_feedback.color = Colors.TEXT_SECONDARY
-                self.page.update()
-                return
-            listening["session"] = True
-            cmd_feedback.value = "جلسة صوتية نشطة — أعطِ أوامرك. قل «إيقاف» للإنهاء"
-            cmd_feedback.color = Colors.PRIMARY
-            _start_listen()
-
-        mic_btn.on_click = toggle_voice
-        cmd_field.on_submit = run_command
-        command_bar = ft.Container(
-            ft.Column(
+        # Quick actions as one thin strip -- was a tall standalone card that
+        # only repeated the same six icons with a header.
+        quick_actions = ft.Container(
+            ft.Row(
                 [
-                    ft.Row(
-                        [
-                            cmd_field,
-                            mic_btn,
-                            ft.Container(
-                                ft.Icon(ft.Icons.SEND_ROUNDED, size=20, color=Colors.WHITE),
-                                width=42, height=42, alignment=ft.alignment.center,
-                                bgcolor=Colors.PRIMARY, border_radius=12,
-                                on_click=run_command, ink=True,
-                            ),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    cmd_feedback,
+                    self._action("بيع", ft.Icons.SHOPPING_CART_CHECKOUT, lambda _: self.on_open_sale(), primary=True),
+                    self._action("شراء", ft.Icons.ADD_SHOPPING_CART, lambda _: self.on_open_purchase()),
+                    self._action("الفواتير", ft.Icons.RECEIPT_LONG_OUTLINED, lambda _: self.on_navigate("invoices")),
+                    self._action("قائمة شراء", ft.Icons.SHOPPING_BAG_OUTLINED, lambda _: self._open_purchase_list()),
+                    self._action("المواد", ft.Icons.INVENTORY_2_OUTLINED, lambda _: self.on_navigate("items")),
                 ],
-                spacing=4,
+                alignment=ft.MainAxisAlignment.SPACE_AROUND,
             ),
-            padding=ft.padding.only(bottom=8),
+            padding=ft.padding.symmetric(horizontal=15, vertical=6),
+            bgcolor=Colors.WHITE,
+            border=ft.border.all(1, Colors.BORDER),
+            border_radius=20,
+            shadow=Shadow.SM,
+        )
+
+        # ---- card builder -------------------------------------------------
+        card_style = dict(
+            padding=16,
+            bgcolor=Colors.WHITE,
+            border=ft.border.all(1, Colors.BORDER),
+            border_radius=20,
+            shadow=Shadow.SM,
+        )
+
+        def _titled(
+            title: str,
+            controls: list[ft.Control],
+            *,
+            trailing: ft.Control | None = None,
+            spacing: int = 10,
+        ) -> ft.Container:
+            header: list[ft.Control] = [ft.Text(title, size=15, weight=ft.FontWeight.BOLD, expand=True)]
+            if trailing is not None:
+                header.append(trailing)
+            return ft.Container(
+                ft.Column(
+                    [ft.Row(header, vertical_alignment=ft.CrossAxisAlignment.CENTER), *controls],
+                    spacing=spacing,
+                ),
+                **card_style,
+            )
+
+        # Merged "ذكاء الأعمال": the single headline insight + smart alerts +
+        # follow-up decisions. These were three near-duplicate surfaces (the
+        # insight already re-derived the most urgent alert), so they now read
+        # as one card instead of repeating across the page.
+        intelligence_items: list[ft.Control] = [
+            self._smart_insight(
+                alerts=smart_alerts,
+                best_sellers=best_sellers,
+                profit_change=profit_change,
+                net_profit=current_stmt["net_profit"],
+            )
+        ]
+        decision_items = self._decisions_list(decisions) if (decisions and len(decisions) > 1) else []
+        intelligence_items.extend(alerts_controls)
+        intelligence_items.extend(decision_items)
+        if not alerts_controls and not decision_items:
+            intelligence_items.append(
+                ft.Text("لا إشارات تحتاج انتباهك الآن — استمر بأدائك.", size=11, color=Colors.TEXT_FAINT)
+            )
+        intelligence_card = _titled("ذكاء الأعمال", intelligence_items)
+
+        period_card = _titled(
+            "أداء الفترة",
+            [
+                metric_row([
+                    self._period_stat("المبيعات", current_stmt["sales"], sales_change),
+                    self._period_stat("المشتريات", current_stmt["purchases"], purchases_change, invert=True),
+                    self._period_stat("صافي الربح", current_stmt["net_profit"], profit_change),
+                ]),
+                ft.Text("اتجاه المبيعات آخر ١٤ يومًا", size=10, color=Colors.TEXT_FAINT),
+                self._sparkline(sparkline),
+            ],
+            trailing=self._period_selector(),
+            spacing=12,
+        )
+
+        flow_card = _titled(
+            "المبيعات والمشتريات",
+            [
+                flow_row("المبيعات", sales, Colors.PRIMARY),
+                flow_row("المشتريات", purchases, Colors.PURPLE_LIGHT),
+                ft.Row([
+                    ft.Text("قيمة المخزون", size=11, color=Colors.TEXT_SECONDARY, expand=True),
+                    ft.Text(self.money(summary["inventory_value"]), weight=ft.FontWeight.BOLD, size=12),
+                ]),
+            ],
+            trailing=self._flow_donut(sales, purchases),
+            spacing=13,
+        )
+
+        best_seller_card = _titled(
+            "أفضل الأصناف مبيعًا",
+            best_seller_rows,
+            trailing=ft.Text(period_label, size=10, color=Colors.TEXT_FAINT),
+            spacing=9,
+        )
+
+        restock_card = _titled(
+            "مرشحة لإعادة الطلب",
+            restock_rows,
+            trailing=ft.Icon(ft.Icons.TIPS_AND_UPDATES_OUTLINED, size=16, color=Colors.TEXT_FAINT),
+            spacing=9,
+        )
+
+        recent_card = _titled(
+            "آخر الفواتير",
+            recent_cards,
+            trailing=ft.TextButton("عرض الكل", on_click=lambda _: self.on_navigate("invoices")),
+            spacing=8,
+        )
+
+        # ---- three-column grid -------------------------------------------
+        # Three independent card stacks side by side. Each column is its own
+        # Column, so uneven card heights never leave the gaps a plain
+        # ResponsiveRow would -- and on a normal desktop the whole dashboard
+        # fits without scrolling.
+        col_one = ft.Column([period_card, flow_card], spacing=12, expand=True)
+        col_two = ft.Column([intelligence_card, best_seller_card], spacing=12, expand=True)
+
+        col_three_children: list[ft.Control] = []
+        if weekly:
+            col_three_children.append(self._weekly_owner_card(weekly))
+        col_three_children.extend([restock_card, recent_card])
+        col_three = ft.Column(col_three_children, spacing=12, expand=True)
+
+        grid = ft.Row(
+            [col_one, col_two, col_three],
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
+        kpi_container = ft.Container(
+            metric_row([
+                self._metric("صافي الربح", self.display(summary.get("net_profit_display", summary["net_profit"])), icon=ft.Icons.QUERY_STATS, accent=Colors.SUCCESS, note="بعد تكلفة المبيعات والمصروفات"),
+                self._metric("رصيد الصندوق", self.display(summary.get("cash_display", summary["cash"])), icon=ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, accent=Colors.PRIMARY, note="الرصيد النقدي الحالي"),
+                self._metric("ذمم العملاء", self.display(summary.get("receivables_display", summary["receivables"])), icon=ft.Icons.PEOPLE_OUTLINE, accent=Colors.WARNING, note="مبالغ مستحقة التحصيل"),
+                self._metric("ذمم الموردين", self.display(summary.get("payables_display", summary["payables"])), icon=ft.Icons.LOCAL_SHIPPING_OUTLINED, accent=Colors.DANGER, note="مبالغ مستحقة الدفع"),
+            ], spacing=10),
+            visible=kpis_visible["v"],
+        )
+        kpi_toggle_icon = ft.Icon(
+            ft.Icons.VISIBILITY_OFF_OUTLINED if kpis_visible["v"] else ft.Icons.INSIGHTS_OUTLINED,
+            size=17,
+            color=Colors.TEXT_SECONDARY,
+        )
+        kpi_toggle_text = ft.Text(
+            "إخفاء الإحصائيات" if kpis_visible["v"] else "إظهار الإحصائيات",
+            size=11,
+            color=Colors.TEXT_SECONDARY,
+        )
+
+        def _toggle_kpis(_=None):
+            kpis_visible["v"] = not kpis_visible["v"]
+            kpi_container.visible = kpis_visible["v"]
+            try:
+                self.ctx.settings.set(kpi_pref_key, "1" if kpis_visible["v"] else "0")
+            except Exception:
+                pass
+            kpi_toggle_icon.name = (
+                ft.Icons.VISIBILITY_OFF_OUTLINED if kpis_visible["v"] else ft.Icons.INSIGHTS_OUTLINED
+            )
+            kpi_toggle_text.value = "إخفاء الإحصائيات" if kpis_visible["v"] else "إظهار الإحصائيات"
+            self.page.update()
+
+        kpi_header = ft.Row(
+            [
+                ft.Text("مؤشرات الأداء", size=12, weight=ft.FontWeight.W_600, color=Colors.TEXT_SECONDARY),
+                ft.Container(expand=True),
+                ft.Container(
+                    ft.Row([kpi_toggle_icon, kpi_toggle_text], spacing=5),
+                    padding=ft.padding.symmetric(horizontal=10, vertical=5),
+                    border_radius=10,
+                    ink=True,
+                    on_click=_toggle_kpis,
+                ),
+            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
         scrollable_body = ft.Column(
             [
-                pulse_card,
-                command_bar,
-                ft.Column(self._decisions_list(decisions), spacing=6) if decisions and len(decisions) > 1 else ft.Container(),
-                self._weekly_owner_card(weekly) if weekly else ft.Container(),
-                self._smart_insight(alerts=smart_alerts, best_sellers=best_sellers, profit_change=profit_change, net_profit=current_stmt["net_profit"]),
-                ft.ResponsiveRow(
-                    [
-                        ft.Container(self._metric("صافي الربح", self.money(summary["net_profit"]), icon=ft.Icons.QUERY_STATS, accent=Colors.SUCCESS, note="بعد تكلفة المبيعات والمصروفات"), col={"xs": 6, "md": 3}),
-                        ft.Container(self._metric("رصيد الصندوق", self.money(summary["cash"]), icon=ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, accent=Colors.PRIMARY, note="الرصيد النقدي الحالي"), col={"xs": 6, "md": 3}),
-                        ft.Container(self._metric("ذمم العملاء", self.money(summary["receivables"]), icon=ft.Icons.PEOPLE_OUTLINE, accent=Colors.WARNING, note="مبالغ مستحقة التحصيل"), col={"xs": 6, "md": 3}),
-                        ft.Container(self._metric("ذمم الموردين", self.money(summary["payables"]), icon=ft.Icons.LOCAL_SHIPPING_OUTLINED, accent=Colors.DANGER, note="مبالغ مستحقة الدفع"), col={"xs": 6, "md": 3}),
-                    ], spacing=10, run_spacing=10,
-                ),
-                ft.Container(
-                    ft.Column(
-                        [
-                            ft.Row([ft.Text("إجراءات سريعة", size=16, weight=ft.FontWeight.BOLD, expand=True), ft.Text("الأكثر استخدامًا", size=10, color=Colors.TEXT_FAINT)]),
-                            ft.Row(
-                                [
-                                    self._action("بيع", ft.Icons.SHOPPING_CART_CHECKOUT, lambda _: self.on_open_sale(), primary=True),
-                                    self._action("شراء", ft.Icons.ADD_SHOPPING_CART, lambda _: self.on_open_purchase()),
-                                    self._action("الفواتير", ft.Icons.RECEIPT_LONG_OUTLINED, lambda _: self.on_navigate("invoices")),
-                                    self._action("قائمة شراء", ft.Icons.SHOPPING_BAG_OUTLINED, lambda _: self._open_purchase_list()),
-                                    self._action("إغلاق يوم", ft.Icons.LOCK_CLOCK_OUTLINED, lambda _: self._open_day_close()),
-                                    self._action("المواد", ft.Icons.INVENTORY_2_OUTLINED, lambda _: self.on_navigate("items")),
-                                ],
-                                alignment=ft.MainAxisAlignment.SPACE_AROUND,
-                            ),
-                        ], spacing=12,
-                    ),
-                    padding=15, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                ),
-                ft.Container(
-                    ft.Column(
-                        [
-                            ft.Row([ft.Text("أداء الفترة", size=16, weight=ft.FontWeight.BOLD, expand=True), self._period_selector()]),
-                            ft.ResponsiveRow(
-                                [
-                                    ft.Container(self._period_stat("المبيعات", current_stmt["sales"], sales_change), col={"xs": 4}),
-                                    ft.Container(self._period_stat("المشتريات", current_stmt["purchases"], purchases_change, invert=True), col={"xs": 4}),
-                                    ft.Container(self._period_stat("صافي الربح", current_stmt["net_profit"], profit_change), col={"xs": 4}),
-                                ],
-                            ),
-                            ft.Text("اتجاه المبيعات آخر ١٤ يومًا", size=10, color=Colors.TEXT_FAINT),
-                            self._sparkline(sparkline),
-                        ], spacing=12,
-                    ),
-                    padding=16, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                ),
-                ft.ResponsiveRow(
-                    [
-                        ft.Container(
-                            ft.Container(
-                                ft.Column(
-                                    [
-                                        ft.Row(
-                                            [
-                                                ft.Text("المبيعات والمشتريات", size=16, weight=ft.FontWeight.BOLD, expand=True),
-                                                self._flow_donut(sales, purchases),
-                                            ],
-                                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                        ),
-                                        flow_row("المبيعات", sales, Colors.PRIMARY),
-                                        flow_row("المشتريات", purchases, Colors.PURPLE_LIGHT),
-                                        ft.Row([ft.Text("قيمة المخزون", size=11, color=Colors.TEXT_SECONDARY, expand=True), ft.Text(self.money(summary["inventory_value"]), weight=ft.FontWeight.BOLD, size=12)]),
-                                    ], spacing=13,
-                                ),
-                                padding=16, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                            ),
-                            col={"xs": 12, "md": 6},
-                        ),
-                        ft.Container(
-                            ft.Container(
-                                ft.Column([ft.Text("تنبيهات ذكية", size=16, weight=ft.FontWeight.BOLD), *alerts_controls], spacing=10),
-                                padding=16, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                            ),
-                            col={"xs": 12, "md": 6},
-                        ),
-                    ], spacing=10, run_spacing=10,
-                ),
-                ft.ResponsiveRow(
-                    [
-                        ft.Container(
-                            ft.Container(
-                                ft.Column(
-                                    [
-                                        ft.Row([ft.Text("أفضل الأصناف مبيعًا", size=15, weight=ft.FontWeight.BOLD, expand=True), ft.Text(period_label, size=10, color=Colors.TEXT_FAINT)]),
-                                        *best_seller_rows,
-                                    ], spacing=9,
-                                ),
-                                padding=16, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                            ),
-                            col={"xs": 12, "md": 6},
-                        ),
-                        ft.Container(
-                            ft.Container(
-                                ft.Column(
-                                    [
-                                        ft.Row([ft.Text("مرشحة لإعادة الطلب", size=15, weight=ft.FontWeight.BOLD, expand=True), ft.Icon(ft.Icons.TIPS_AND_UPDATES_OUTLINED, size=16, color=Colors.TEXT_FAINT)]),
-                                        *restock_rows,
-                                    ], spacing=9,
-                                ),
-                                padding=16, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                            ),
-                            col={"xs": 12, "md": 6},
-                        ),
-                    ], spacing=10, run_spacing=10,
-                ),
-                ft.Container(
-                    ft.Column([ft.Row([ft.Text("آخر الفواتير", size=16, weight=ft.FontWeight.BOLD, expand=True), ft.TextButton("عرض الكل", on_click=lambda _: self.on_navigate("invoices"))]), *recent_cards], spacing=8),
-                    padding=14, bgcolor=Colors.WHITE, border=ft.border.all(1, Colors.BORDER), border_radius=20, shadow=Shadow.SM,
-                ),
+                hero_row,
+                kpi_header,
+                kpi_container,
+                quick_actions,
+                self.day_close_card(),
+                grid,
             ],
             spacing=14,
             scroll=ft.ScrollMode.AUTO,
             expand=True,
         )
 
-        self.content.content = ft.Column(
-            [pinned_header, scrollable_body],
-            spacing=0,
-            expand=True,
-        )
+        self.content.content = scrollable_body
         self.page.update()
 
 

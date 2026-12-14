@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+from nano_offline.core import currency
 from nano_offline.core.database import Database
 
 
 class StatementService:
     def __init__(self, db: Database):
         self.db = db
+
+    def _display_ctx(self, conn):
+        settings = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key,value FROM settings").fetchall()}
+        code = currency.get_display_currency(settings)
+        current = currency.get_exchange_rate(settings)
+
+        def rate_of(display_rate) -> float:
+            if code == currency.DISPLAY_CURRENCY_USD:
+                return 1.0
+            try:
+                rate = float(display_rate or 0)
+            except (TypeError, ValueError):
+                rate = 0.0
+            return rate if rate > 0 else current
+
+        return code, current, rate_of
 
     def party_statement(
         self,
@@ -21,15 +38,26 @@ class StatementService:
             if party is None:
                 raise ValueError("الحساب غير موجود")
 
+            _code, _cur, _rate_of = self._display_ctx(conn)
+
             before_sql = "SELECT COALESCE(SUM(debit-credit),0) FROM ledger_entries WHERE party_type=? AND party_id=? AND account_code=?"
             params: list[object] = [party_type, party_id, account]
+            # Opening balances are a starting balance, never a period movement:
+            # always fold them into the opening figure (and exclude them from
+            # the rows below) so a statement never shows the opening inside the
+            # period's closing total.
             if date_from:
-                before_sql += " AND entry_date<?"
+                before_sql += " AND (source_type='opening' OR entry_date<?)"
                 params.append(date_from)
             else:
-                before_sql += " AND 1=0"
+                before_sql += " AND source_type='opening'"
             raw_opening = float(conn.execute(before_sql, params).fetchone()[0])
             opening = raw_opening if sign == 1 else -raw_opening
+            # Balances (opening/running) are live USD debts shown at today's
+            # rate, so they revalue when the rate changes. Individual movements
+            # keep their own historical snapshot below (and in the grid rows).
+            current_factor = 1.0 if _code == currency.DISPLAY_CURRENCY_USD else _cur
+            opening_disp = opening * current_factor
 
             # Historical rate/currency for this specific movement -- pulled from
             # whichever source document produced it, so each row can be printed
@@ -37,7 +65,7 @@ class StatementService:
             # payments/vouchers each carry their own snapshot; see
             # invoice_exchange_rate / payment_exchange_rate).
             sql = """SELECT le.id,le.entry_date,le.account_code,le.debit,le.credit,
-                            le.source_type,le.source_id,le.description,le.created_at,
+                            le.source_type,le.source_id,le.description,le.created_at,le.display_rate,
                             CASE le.source_type
                                 WHEN 'invoice' THEN i.invoice_exchange_rate
                                 WHEN 'payment' THEN p.payment_exchange_rate
@@ -53,7 +81,8 @@ class StatementService:
                      FROM ledger_entries le
                      LEFT JOIN invoices i ON le.source_type='invoice' AND i.id=le.source_id
                      LEFT JOIN payments p ON le.source_type='payment' AND p.id=le.source_id
-                     WHERE le.party_type=? AND le.party_id=? AND le.account_code=?"""
+                     WHERE le.party_type=? AND le.party_id=? AND le.account_code=?
+                       AND le.source_type<>'opening'"""
             row_params: list[object] = [party_type, party_id, account]
             if date_from:
                 sql += " AND le.entry_date>=?"
@@ -68,14 +97,19 @@ class StatementService:
             rows: list[dict] = []
             debit_total = 0.0
             credit_total = 0.0
+            debit_disp = 0.0
+            credit_disp = 0.0
             for raw in ledger_rows:
                 row = dict(raw)
                 debit = float(row["debit"] or 0)
                 credit = float(row["credit"] or 0)
+                factor = _rate_of(row.get("display_rate"))
                 movement = (debit - credit) if sign == 1 else (credit - debit)
                 running += movement
                 debit_total += debit
                 credit_total += credit
+                debit_disp += debit * factor
+                credit_disp += credit * factor
                 row["movement"] = movement
                 row["balance"] = running
                 row["source_label"] = self._source_label(row["source_type"])
@@ -103,6 +137,10 @@ class StatementService:
                 "debit_total": debit_total,
                 "credit_total": credit_total,
                 "closing_balance": running,
+                "opening_balance_display": opening_disp,
+                "debit_total_display": debit_disp,
+                "credit_total_display": credit_disp,
+                "closing_balance_display": running * current_factor,
                 "current_balance": current_balance,
                 "open_invoices": open_invoices,
                 "credit_balance": abs(current_balance) if current_balance < 0 else 0.0,
@@ -139,6 +177,7 @@ class StatementService:
             "payment": "دفعة",
             "expense": "مصروف",
             "day_close": "تسوية",
+            "opening": "رصيد افتتاحي",
         }.get(str(source_type), str(source_type))
 
     # General-ledger account registry: every account_code the rebuilder and
@@ -155,6 +194,12 @@ class StatementService:
         "COGS": ("تكلفة البضاعة", "debit"),
         "INVENTORY": ("المخزون", "debit"),
         "EXPENSE": ("المصروفات", "debit"),
+        "OPENING_EQUITY": ("رأس المال / حقوق الملكية الافتتاحية", "credit"),
+        # Cash-count variance accounts: a day close that posts an adjustment
+        # books the surplus as other income and the shortfall as other expense
+        # so every posting stays two-sided (see CashDayCloseService.close_day).
+        "CASH_OVERAGE": ("فائض جرد الصندوق", "credit"),
+        "CASH_SHORTAGE": ("عجز جرد الصندوق", "debit"),
     }
 
     @classmethod
@@ -167,15 +212,24 @@ class StatementService:
         One row per known account (zero rows included, as a real trial
         balance lists every account), each with its debit/credit totals and
         its balance on the account's normal side, plus grand totals and a
-        balanced flag. NOTE: day-close adjustments post single-sided CASH
-        lines, so a posted adjustment shows here honestly as a difference
-        instead of being silently absorbed.
+        balanced flag. A posted day-close adjustment is booked two-sided
+        (CASH against CASH_OVERAGE / CASH_SHORTAGE), so it keeps the trial
+        balance balanced instead of showing as a difference.
         """
         with self.db.connect() as conn:
+            _code, _cur, _rate_of = self._display_ctx(conn)
+            _led = "1.0" if _code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(display_rate, {_cur})"
             sums = {
                 str(r["account_code"]): (float(r["d"] or 0), float(r["c"] or 0))
                 for r in conn.execute(
                     "SELECT account_code, COALESCE(SUM(debit),0) AS d, COALESCE(SUM(credit),0) AS c"
+                    " FROM ledger_entries GROUP BY account_code"
+                ).fetchall()
+            }
+            sums_disp = {
+                str(r["account_code"]): (float(r["d"] or 0), float(r["c"] or 0))
+                for r in conn.execute(
+                    f"SELECT account_code, COALESCE(SUM(debit*{_led}),0) AS d, COALESCE(SUM(credit*{_led}),0) AS c"
                     " FROM ledger_entries GROUP BY account_code"
                 ).fetchall()
             }
@@ -196,12 +250,17 @@ class StatementService:
                 })
                 total_debit += d
                 total_credit += c
+            total_debit_disp = sum(v[0] for v in sums_disp.values())
+            total_credit_disp = sum(v[1] for v in sums_disp.values())
             return {
                 "accounts": accounts,
                 "total_debit": total_debit,
                 "total_credit": total_credit,
                 "difference": total_debit - total_credit,
                 "balanced": abs(total_debit - total_credit) <= 1e-6,
+                "total_debit_display": total_debit_disp,
+                "total_credit_display": total_credit_disp,
+                "difference_display": total_debit_disp - total_credit_disp,
             }
 
     def account_statement(
@@ -224,6 +283,7 @@ class StatementService:
             return (debit - credit) if sign == 1 else (credit - debit)
 
         with self.db.connect() as conn:
+            _code, _cur, _rate_of = self._display_ctx(conn)
             params: list[object] = [code]
             before_sql = "SELECT COALESCE(SUM(debit-credit),0) FROM ledger_entries WHERE account_code=?"
             if date_from:
@@ -233,8 +293,13 @@ class StatementService:
                 before_sql += " AND 1=0"
             raw_opening = float(conn.execute(before_sql, params).fetchone()[0])
             opening = raw_opening if sign == 1 else -raw_opening
+            _factor = "1.0" if _code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(display_rate, {_cur})"
+            raw_opening_disp = float(conn.execute(
+                before_sql.replace("COALESCE(SUM(debit-credit),0)", f"COALESCE(SUM((debit-credit)*{_factor}),0)"), params
+            ).fetchone()[0])
+            opening_disp = raw_opening_disp if sign == 1 else -raw_opening_disp
             sql = """SELECT le.id,le.entry_date,le.account_code,le.debit,le.credit,
-                            le.source_type,le.source_id,le.description,le.created_at,
+                            le.source_type,le.source_id,le.description,le.created_at,le.display_rate,
                             le.party_type,le.party_id,
                             COALESCE(c.name, s.name) AS party_name
                      FROM ledger_entries le
@@ -253,14 +318,19 @@ class StatementService:
             rows: list[dict] = []
             debit_total = 0.0
             credit_total = 0.0
+            debit_disp = 0.0
+            credit_disp = 0.0
             for raw in conn.execute(sql, row_params).fetchall():
                 row = dict(raw)
                 debit = float(row["debit"] or 0)
                 credit = float(row["credit"] or 0)
+                factor = _rate_of(row.get("display_rate"))
                 movement = _signed(debit, credit)
                 running += movement
                 debit_total += debit
                 credit_total += credit
+                debit_disp += debit * factor
+                credit_disp += credit * factor
                 row["movement"] = movement
                 row["balance"] = running
                 row["source_label"] = self._source_label(row["source_type"])
@@ -274,4 +344,8 @@ class StatementService:
                 "debit_total": debit_total,
                 "credit_total": credit_total,
                 "closing_balance": running,
+                "opening_balance_display": opening_disp,
+                "debit_total_display": debit_disp,
+                "credit_total_display": credit_disp,
+                "closing_balance_display": opening_disp + (_signed(debit_disp, credit_disp)),
             }

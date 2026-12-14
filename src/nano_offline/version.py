@@ -1,4 +1,4 @@
-APP_VERSION = "0.17.3"
-BUILD_NUMBER = 48  # FIX_0.17.3: 6-place money storage so SYP prices round-trip exactly
+APP_VERSION = "0.17.138"
+BUILD_NUMBER = 184  # FIX_0.17.138: F01 complete (session required for business reads)
 
 __all__ = ["APP_VERSION", "BUILD_NUMBER"]

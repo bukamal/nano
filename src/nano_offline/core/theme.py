@@ -1,4 +1,4 @@
-"""Centralized design tokens for the Nano UI — light *and* dark aware.
+"""Centralized design tokens for the Cashir UI — light *and* dark aware.
 
 Every color used across the app's views should come from here instead of
 being repeated as a raw hex literal. This keeps the visual language
@@ -10,11 +10,12 @@ Usage (unchanged from before dark mode existed — this is the whole point):
 
     ft.Text("...", color=Colors.TEXT_PRIMARY)
 
-Dark mode wiring
+Theme wiring
 -----------------
 ``Colors`` and ``Shadow`` are no longer plain classes with fixed class
 attributes. ``Colors.PRIMARY`` (etc.) is resolved *at access time* against
-whichever mode is currently active (see ``set_mode``/``get_mode`` below),
+the active light/dark mode and the selected brand accent (see
+``set_mode``/``set_brand_accent`` below),
 via a metaclass ``__getattr__`` (only invoked once *normal* attribute
 lookup fails — which is why the classes below have empty bodies instead of
 the literal hex values). This means every one of the hundreds of existing
@@ -26,7 +27,7 @@ dark mode is active instead of always getting the light one.
 The one thing this trick does *not* do for free is repaint controls that
 were already built and added to the page before the mode changed — a
 ``ft.Text(color=Colors.TEXT_PRIMARY)`` bakes in a concrete color string the
-moment it's constructed, same as any other Python attribute access. Nano's
+moment it's constructed, same as any other Python attribute access. Cashir's
 views are cheap to rebuild from scratch (every ``*_view.py`` builds fresh
 controls on every ``show_center()`` call, nothing is cached/reused), so a
 mode switch is applied by re-running whichever full-screen rebuild the app
@@ -47,6 +48,132 @@ import flet as ft
 # ``core.theme_settings.resolve_effective_mode``'s job; this module only
 # ever deals in the end result, so it stays a trivial on/off switch.
 _state: dict[str, str] = {"mode": "light"}
+_DEFAULT_BRAND_ACCENT = "#0B5FCC"
+_brand_accent = _DEFAULT_BRAND_ACCENT
+# Brand *style*: "gradient" paints the familiar three-stop brand ramp,
+# "solid" flattens every brand surface to one fully-saturated block. Kept
+# separate from the accent so the same colour can be shown either way.
+_DEFAULT_BRAND_STYLE = "gradient"
+_BRAND_STYLES = ("gradient", "solid")
+_brand_style = _DEFAULT_BRAND_STYLE
+BRAND_PRESETS = (
+    ("#0B5FCC", "أزرق كاشير"),
+    ("#2563EB", "أزرق ملكي"),
+    ("#0E7490", "محيطي"),
+    ("#0F766E", "تركوازي"),
+    ("#047857", "زمردي"),
+    ("#4F46E5", "نيلي"),
+    ("#7C3AED", "بنفسجي"),
+    ("#BE185D", "وردي توتي"),
+    ("#C2410C", "طوبي"),
+    ("#B45309", "كهرماني"),
+    ("#475569", "رمادي أردوازي"),
+    ("#334155", "فحمي"),
+)
+
+
+def _blend_color(color: str, target: str, amount: float) -> str:
+    source_rgb = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
+    target_rgb = tuple(int(target[index:index + 2], 16) for index in (1, 3, 5))
+    blended = tuple(
+        round(source + (destination - source) * amount)
+        for source, destination in zip(source_rgb, target_rgb, strict=True)
+    )
+    return "#" + "".join(f"{channel:02X}" for channel in blended)
+
+
+_brand_tokens_cache: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+
+
+def _brand_tokens(accent: str) -> tuple[dict[str, str], dict[str, str]]:
+    # Memoised per accent: brand tokens are resolved on *every* ``Colors.X``
+    # access (thousands of times while building a screen), and recomputing the
+    # blend arithmetic each time was a measurable chunk of UI build time.
+    cached = _brand_tokens_cache.get(accent)
+    if cached is not None:
+        return cached
+    light = {
+        "PRIMARY": accent,
+        "PRIMARY_DARK": _blend_color(accent, "#000000", 0.20),
+        "PRIMARY_BG": _blend_color(accent, "#FFFFFF", 0.92),
+        "PRIMARY_BORDER": _blend_color(accent, "#FFFFFF", 0.68),
+        # Three-stop brand ramp (deep -> primary -> sky) used by every gradient
+        # header/hero, derived from the accent so a single Appearance choice
+        # repaints the whole gradient language.
+        "BRAND_START": accent,
+        "BRAND_MID": _blend_color(accent, "#2563EB", 0.45),
+        "BRAND_DEEP": _blend_color(accent, "#000000", 0.18),
+        "BRAND_CYAN": _blend_color(accent, "#22D3EE", 0.55),
+    }
+    dark = {
+        "PRIMARY": _blend_color(accent, "#FFFFFF", 0.32),
+        "PRIMARY_DARK": _blend_color(accent, "#FFFFFF", 0.46),
+        "PRIMARY_BG": _blend_color(accent, "#000000", 0.82),
+        "PRIMARY_BORDER": _blend_color(accent, "#000000", 0.52),
+        "BRAND_START": accent,
+        "BRAND_MID": _blend_color(accent, "#3B82F6", 0.42),
+        "BRAND_DEEP": _blend_color(accent, "#000000", 0.18),
+        "BRAND_CYAN": _blend_color(accent, "#22D3EE", 0.60),
+    }
+    _brand_tokens_cache[accent] = (light, dark)
+    return light, dark
+
+
+def normalize_brand_accent(color: str | None) -> str:
+    candidate = str(color or _DEFAULT_BRAND_ACCENT).strip().upper()
+    if len(candidate) == 7 and candidate.startswith("#"):
+        try:
+            int(candidate[1:], 16)
+        except ValueError:
+            return _DEFAULT_BRAND_ACCENT
+        return candidate
+    return _DEFAULT_BRAND_ACCENT
+
+
+def set_brand_accent(color: str | None) -> None:
+    """Set the shared brand color used by UI and documents."""
+    global _brand_accent
+    _brand_accent = normalize_brand_accent(color)
+
+
+def get_brand_accent() -> str:
+    return _brand_accent
+
+
+def normalize_brand_style(style: str | None) -> str:
+    candidate = str(style or "").strip().lower()
+    return candidate if candidate in _BRAND_STYLES else _DEFAULT_BRAND_STYLE
+
+
+def set_brand_style(style: str | None) -> None:
+    """Choose how brand surfaces are painted app-wide: ``"gradient"`` (the
+    default three-stop ramp) or ``"solid"`` (one saturated, flat block)."""
+    global _brand_style
+    _brand_style = normalize_brand_style(style)
+
+
+def get_brand_style() -> str:
+    return _brand_style
+
+
+# Global bold switch (Admin > المظهر). When on, shared components render their
+# labels at W_700 so buttons/menus/titles/tabs/etc. follow the setting even
+# when they set an explicit weight.
+_ui_bold = False
+
+
+def set_ui_bold(enabled: bool) -> None:
+    global _ui_bold
+    _ui_bold = bool(enabled)
+
+
+def ui_bold() -> bool:
+    return _ui_bold
+
+
+def weight(default: "ft.FontWeight | None" = None) -> "ft.FontWeight | None":
+    """The render weight for a label: bold when the global switch is on."""
+    return ft.FontWeight.W_700 if _ui_bold else default
 
 
 def get_mode() -> str:
@@ -76,28 +203,40 @@ class _LightTokens:
     ``_LIGHT`` can be built from it instead of duplicated by hand.
     """
 
-    # Brand / primary — deep teal instead of the generic Material blue that
-    # nearly every SaaS/accounting app defaults to. Reads as "financial" and
-    # trustworthy without colliding with the success-green or purple accents
-    # already used elsewhere in the palette.
-    PRIMARY = "#0F766E"
-    PRIMARY_DARK = "#115E59"
-    PRIMARY_BG = "#F0FDFA"
-    PRIMARY_BORDER = "#99F6E4"
+    # Brand / primary — Cashir blue, taken from the app mark. The cyan
+    # accent mirrors the highlight ribbon in the logo and is used as the
+    # second stop of brand gradients (splash, auth panel, badges).
+    PRIMARY = "#0B5FCC"
+    PRIMARY_DARK = "#0A4CAB"
+    PRIMARY_BG = "#EAF3FF"
+    PRIMARY_BORDER = "#BBD4F9"
+    BRAND_START = "#0B5FCC"
+    BRAND_MID = "#1761DA"
+    BRAND_DEEP = "#0A4CAB"
+    BRAND_CYAN = "#189FDE"
 
-    # Neutral surfaces
+    # Neutral surfaces — a subtle cool tint gives depth instead of the flat
+    # grey that made every screen read the same.
     WHITE = "#FFFFFF"
-    BACKGROUND = "#F8FAFC"
-    BACKGROUND_ALT = "#F1F5F9"
+    BACKGROUND = "#F4F7FD"
+    BACKGROUND_ALT = "#EAF0FA"
 
-    # Borders
-    BORDER = "#E2E8F0"
-    BORDER_ALT = "#E5E7EB"
-    BORDER_STRONG = "#CBD5E1"
+    # Borders — tinted towards the brand hue rather than neutral grey.
+    BORDER = "#E3EAF6"
+    BORDER_ALT = "#E8EEF8"
+    BORDER_STRONG = "#C7D2E5"
+    # Table gridlines — deliberately near-black and crisp (the faint BORDER
+    # above made wide tables wash out). Used for the horizontal + vertical
+    # separators in DataGrid.
+    GRID_LINE = "#1E293B"
+    # Table header bar: light (white) bar with near-black label text in light
+    # mode; dark bar with light text in dark mode.
+    HEADER_BG = "#FFFFFF"
+    HEADER_TEXT = "#0F172A"
 
     # Text
     TEXT_PRIMARY = "#0F172A"
-    TEXT_SECONDARY = "#64748B"
+    TEXT_SECONDARY = "#5B6B7F"
     TEXT_MUTED = "#475569"
     TEXT_MUTED_DARK = "#334155"
     TEXT_FAINT = "#94A3B8"
@@ -132,6 +271,11 @@ class _LightTokens:
     PURPLE_LIGHT = "#8B5CF6"
     PURPLE_BG = "#F5F3FF"
 
+    # Gold/yellow — money emphasis (amounts, prices, totals rows). Kept dark
+    # enough in light mode to stay readable as text, bright in dark mode.
+    GOLD = "#A16207"
+    GOLD_BG = "#FEF9C3"
+
 
 _LIGHT: dict[str, str] = {k: v for k, v in vars(_LightTokens).items() if k.isupper()}
 
@@ -142,16 +286,23 @@ _LIGHT: dict[str, str] = {k: v for k, v in vars(_LightTokens).items() if k.isupp
 # semantic colors (success/danger/warning) keep their identity while
 # backing off enough to stay legible on a dark surface.
 _DARK: dict[str, str] = {
-    "PRIMARY": "#2DD4BF",
-    "PRIMARY_DARK": "#5EEAD4",
-    "PRIMARY_BG": "#0F2E2B",
-    "PRIMARY_BORDER": "#134E4A",
+    "PRIMARY": "#60A5FA",
+    "PRIMARY_DARK": "#93C5FD",
+    "PRIMARY_BG": "#0E2A4E",
+    "PRIMARY_BORDER": "#1E4B8F",
+    "BRAND_START": "#0B5FCC",
+    "BRAND_MID": "#3B82F6",
+    "BRAND_DEEP": "#0A4CAB",
+    "BRAND_CYAN": "#38BDF8",
     "WHITE": "#1E293B",  # "card surface" — kept token role, not literal color
     "BACKGROUND": "#0F172A",
     "BACKGROUND_ALT": "#1E293B",
     "BORDER": "#334155",
     "BORDER_ALT": "#334155",
     "BORDER_STRONG": "#475569",
+    "GRID_LINE": "#64748B",
+    "HEADER_BG": "#1E293B",
+    "HEADER_TEXT": "#F1F5F9",
     "TEXT_PRIMARY": "#F1F5F9",
     "TEXT_SECONDARY": "#94A3B8",
     "TEXT_MUTED": "#CBD5E1",
@@ -177,6 +328,8 @@ _DARK: dict[str, str] = {
     "PURPLE": "#A78BFA",
     "PURPLE_LIGHT": "#C4B5FD",
     "PURPLE_BG": "#241A3A",
+    "GOLD": "#FACC15",
+    "GOLD_BG": "#3A2A0A",
 }
 
 assert set(_DARK) == set(_LIGHT), "dark/light token tables drifted out of sync"
@@ -184,6 +337,9 @@ assert set(_DARK) == set(_LIGHT), "dark/light token tables drifted out of sync"
 
 class _ColorsMeta(type):
     def __getattr__(cls, name: str):
+        if name in {"PRIMARY", "PRIMARY_DARK", "PRIMARY_BG", "PRIMARY_BORDER", "BRAND_START", "BRAND_MID", "BRAND_DEEP", "BRAND_CYAN"}:
+            light, dark = _brand_tokens(_brand_accent)
+            return (dark if _state["mode"] == "dark" else light)[name]
         table = _DARK if _state["mode"] == "dark" else _LIGHT
         try:
             return table[name]
@@ -251,6 +407,9 @@ _SHADOW_RECIPES: dict[str, tuple[int, int, tuple[int, int], str]] = {
     "SOFT": (14, 0, (0, 3), "BORDER"),  # used by the smart barcode scanner's floating chips/dock
     "MD": (18, 0, (0, 5), "BORDER"),
     "LG": (26, 0, (0, 9), "BORDER_STRONG"),
+    # A soft tinted "glow" for brand-gradient chips/headers — reads as depth in
+    # light mode and a gentle halo in dark mode without a hard edge.
+    "GLOW": (28, 0, (0, 6), "PRIMARY"),
 }
 
 
@@ -367,7 +526,99 @@ class LazyPalette:
         return (getattr(Colors, t) for t in self._tokens)
 
 
+def _flat_gradient(color: str) -> ft.LinearGradient:
+    """A visually-solid fill (a two-stop gradient with identical stops, since
+    Flutter needs at least two) so solid mode and gradient mode share the
+    exact same ``gradient=`` call sites."""
+    return ft.LinearGradient(
+        colors=[color, color],
+        begin=ft.alignment.center_left,
+        end=ft.alignment.center_right,
+    )
+
+
+def _use_solid(style: str | None) -> bool:
+    return (style if style is not None else _brand_style) == "solid"
+
+
+def brand_gradient(*, soft: bool = False, diagonal: bool = True, style: str | None = None) -> ft.LinearGradient:
+    """The shared brand gradient (deep -> primary -> sky).
+
+    One helper so splash, the command bar, section headers and every hero use
+    the exact same ramp; ``soft=True`` returns a very light wash suited to
+    large background surfaces instead of a header. In solid mode the ramp
+    collapses to one saturated brand block. ``style`` overrides the active
+    style (used by the settings live-preview).
+    """
+    if _use_solid(style):
+        # Bold and clearly visible: headers become the full brand colour, and
+        # the "soft" wash becomes a *rich mid tint* (not the near-white wash
+        # that made solid mode look identical to gradient mode).
+        base = _blend_color(Colors.BRAND_START, "#FFFFFF", 0.58) if soft else Colors.BRAND_START
+        return _flat_gradient(base)
+    colors = [Colors.BRAND_START, Colors.BRAND_MID, Colors.BRAND_CYAN]
+    if soft:
+        colors = [_blend_color(color, "#FFFFFF", 0.90) for color in colors]
+    begin = ft.alignment.top_left if diagonal else ft.alignment.center_left
+    end = ft.alignment.bottom_right if diagonal else ft.alignment.center_right
+    return ft.LinearGradient(colors=colors, begin=begin, end=end)
+
+
+def tile_gradient(accent: str, *, diagonal: bool = True, style: str | None = None) -> ft.LinearGradient:
+    """A dark -> accent -> bright ramp that stays white-text safe.
+
+    Shortcut tiles/first-run cards put white labels straight on the gradient,
+    so unlike ``brand_gradient`` this keeps every stop dark enough for AA text.
+    In solid mode the accent is shown as one flat, fully-saturated block.
+    """
+    if _use_solid(style):
+        # Only deepened enough to keep white labels legible on light hues.
+        return _flat_gradient(_blend_color(accent, "#000000", 0.08))
+    deep = _blend_color(accent, "#000000", 0.32)
+    bright = _blend_color(accent, "#FFFFFF", 0.10)
+    begin = ft.alignment.top_left if diagonal else ft.alignment.center_left
+    end = ft.alignment.bottom_right if diagonal else ft.alignment.center_right
+    return ft.LinearGradient(colors=[deep, accent, bright], begin=begin, end=end)
+
+
+# Distinct white-text-safe accent hues for the home shortcut tiles.
+TILE_ACCENTS = ("#0B5FCC", "#7C3AED", "#059669", "#EA580C", "#0891B2", "#BE185D")
+
+
+def tint(accent: str, amount: float = 0.90) -> str:
+    """Lighten ``accent`` towards white — for tinted backgrounds/borders."""
+    return _blend_color(accent, "#FFFFFF", amount)
+
+
+def shade(accent: str, amount: float = 0.25) -> str:
+    """Darken ``accent`` towards black — for text over tinted surfaces."""
+    return _blend_color(accent, "#000000", amount)
+
+
+def surface_gradient(style: str | None = None) -> ft.LinearGradient:
+    """A soft wash (card surface -> faint brand tint) for elevated cards.
+
+    In solid mode the wash flattens to the plain surface colour so cards read
+    as clean, untextured panes.
+    """
+    if _use_solid(style):
+        return _flat_gradient(Colors.WHITE)
+    if _state["mode"] == "dark":
+        return ft.LinearGradient(
+            colors=[Colors.WHITE, Colors.BACKGROUND_ALT],
+            begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+        )
+    return ft.LinearGradient(
+        colors=[Colors.WHITE, _blend_color(Colors.BRAND_CYAN, "#FFFFFF", 0.93)],
+        begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+    )
+
+
 __all__ = [
     "Colors", "Spacing", "Radius", "IconSize", "Shadow", "SEVERITY_STYLE", "STATUS_STYLES", "LazyPalette",
-    "get_mode", "set_mode", "is_dark",
+    "BRAND_PRESETS", "get_brand_accent", "set_brand_accent", "normalize_brand_accent",
+    "get_brand_style", "set_brand_style", "normalize_brand_style",
+    "get_mode", "set_mode", "is_dark", "ui_bold", "set_ui_bold", "weight",
+    "brand_gradient", "surface_gradient",
+    "tile_gradient", "TILE_ACCENTS", "tint", "shade",
 ]

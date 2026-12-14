@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from nano_offline.core.asyncdb import Offloadable, blocking
 from nano_offline.core.database import Database
+from nano_offline.repositories.inventory_adjustment import record_inventory_adjustment
 
 
 class StocktakeRepository(Offloadable):
@@ -140,23 +141,13 @@ class StocktakeRepository(Offloadable):
             if str(session["status"]) != "open":
                 raise ValueError("جلسة الجرد ليست مفتوحة")
 
-            today = conn.execute("SELECT date('now') AS d").fetchone()["d"]
             for adj in adjustments:
                 item_id = int(adj["item_id"])
                 diff = float(adj["diff"])
                 if abs(diff) < 1e-9:
                     continue
                 unit_cost = float(adj.get("unit_cost") or 0)
-                conn.execute(
-                    """INSERT INTO inventory_movements(item_id,movement_type,quantity_delta,unit_cost,value_delta,movement_date)
-                       VALUES(?,?,?,?,?,?)""",
-                    (item_id, "adjustment", diff, unit_cost, diff * unit_cost, today),
-                )
-                conn.execute(
-                    """UPDATE items SET quantity=quantity+?, opening_quantity=opening_quantity+?,
-                           updated_at=CURRENT_TIMESTAMP WHERE id=?""",
-                    (diff, diff, item_id),
-                )
+                record_inventory_adjustment(conn, item_id, diff, unit_cost)
 
             conn.execute(
                 "UPDATE stocktake_sessions SET status='committed', committed_at=CURRENT_TIMESTAMP WHERE id=?",

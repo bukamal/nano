@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Callable
@@ -46,6 +48,7 @@ DEFAULT_CONFIG: dict = {
         "priority": "info",
         "drop_percent": 30,          # flag today's sales if this far below the 7-day average
     },
+    "repeat_after_days": 1,
     "quiet_hours": {
         "enabled": False,
         "start_hour": 22,
@@ -114,6 +117,19 @@ class NotificationService:
         # Kept as a plain callback (not an import) so the rules engine never
         # depends on the external layer -- no service import cycle.
         self._external_hook: Callable[[list[Alert]], None] | None = None
+        # Desktop OS-notification hook (Windows/Linux/macOS), wired by
+        # main.py after the Flet page + native bridge exist. Same shape as
+        # _external_hook: plain callback, called for newly-created alerts
+        # only, and never imported from the UI layer.
+        self._system_hook: Callable[[list[Alert]], None] | None = None
+        # Navigation-performance: the rules engine (sync -> generate_alerts)
+        # costs ~180ms on a mid-size shop (measured). It used to run on the
+        # UI thread on EVERY navigation through unread_summary(); the badge
+        # now only reads cheap counts, and the engine runs on a daemon
+        # thread, throttled to one pass per _SYNC_MIN_INTERVAL seconds.
+        self._sync_lock = threading.Lock()
+        self._sync_running = False
+        self._last_sync = 0.0
 
     # -- configuration --------------------------------------------------
     def get_config(self) -> dict:
@@ -171,6 +187,20 @@ class NotificationService:
     def save_config(self, config: dict) -> None:
         self.settings.set(SETTINGS_KEY, json.dumps(_merge_config(config), ensure_ascii=False))
 
+    @staticmethod
+    def _dedupe_key(rule_key: str, today: date, cfg: dict) -> str:
+        try:
+            repeat_days = max(1, min(30, int(cfg.get("repeat_after_days", 1))))
+        except (TypeError, ValueError):
+            repeat_days = 1
+        if repeat_days == 1:
+            bucket_start = today
+        else:
+            anchor = date(1970, 1, 1)
+            elapsed = (today - anchor).days
+            bucket_start = anchor + timedelta(days=(elapsed // repeat_days) * repeat_days)
+        return f"{rule_key}:{bucket_start.isoformat()}"
+
     # -- rule evaluation --------------------------------------------------
     def _receivables_alerts(self, cfg: dict, today: date) -> list[Alert]:
         rule = cfg["receivables"]
@@ -179,22 +209,30 @@ class NotificationService:
         overdue_after = int(rule.get("overdue_after_days", 30))
         remind_before = int(rule.get("remind_before_days", 3))
         try:
-            rows = self.reports.outstanding_invoices("customer")
+            rows = self.reports.collection_priorities(as_of=today.isoformat())["invoices"]
         except Exception:
             return []
 
         overdue: list[dict] = []
         due_soon: list[dict] = []
         for row in rows:
-            raw_date = str(row.get("invoice_date") or "")[:10]
-            try:
-                invoice_date = date.fromisoformat(raw_date)
-            except ValueError:
+            due_raw = str(row.get("due_date") or "")[:10]
+            if due_raw:
+                try:
+                    days_until_due = (date.fromisoformat(due_raw) - today).days
+                except ValueError:
+                    continue
+                if days_until_due < 0:
+                    overdue.append(row)
+                elif days_until_due <= remind_before:
+                    due_soon.append(row)
                 continue
-            age = (today - invoice_date).days
-            if age >= overdue_after:
+
+            # Keep supporting legacy/cash-style invoices that have no
+            # contractual due date, using the existing age threshold.
+            if int(row.get("age_days") or 0) >= overdue_after:
                 overdue.append(row)
-            elif age >= overdue_after - remind_before:
+            elif int(row.get("age_days") or 0) >= overdue_after - remind_before:
                 due_soon.append(row)
 
         alerts: list[Alert] = []
@@ -202,7 +240,7 @@ class NotificationService:
             total = sum(float(r.get("remaining_amount") or 0) for r in overdue)
             # Prefer the customer with the largest remaining balance for a one-tap receipt.
             top = max(overdue, key=lambda r: float(r.get("remaining_amount") or 0))
-            top_id = top.get("party_id")
+            top_id = top.get("id")
             try:
                 top_id = int(top_id) if top_id is not None else None
             except Exception:
@@ -210,11 +248,11 @@ class NotificationService:
             alerts.append(
                 Alert(
                     rule_key="receivables_overdue",
-                    dedupe_key=f"receivables_overdue:{today.isoformat()}",
+                    dedupe_key=self._dedupe_key("receivables_overdue", today, cfg),
                     severity="urgent",
                     title=f"{len(overdue)} فاتورة متأخرة السداد",
-                    body=f"إجمالي المتأخر {total:,.0f} — أقدمها {self._party_hint(overdue)}",
-                    entity_type="customer",
+                    body=f"{total:,.0f} متأخر حسب موعد الاستحقاق — أكبر رصيد لدى {top.get('party_name') or 'عميل'}",
+                    entity_type="invoice",
                     entity_id=top_id,
                 )
             )
@@ -222,11 +260,12 @@ class NotificationService:
             alerts.append(
                 Alert(
                     rule_key="receivables_due_soon",
-                    dedupe_key=f"receivables_due_soon:{today.isoformat()}",
+                    dedupe_key=self._dedupe_key("receivables_due_soon", today, cfg),
                     severity=rule.get("priority", "warning"),
                     title=f"{len(due_soon)} فاتورة تقترب من التأخر",
-                    body="راجع كشوف الحساب قبل أن تتحول لذمم متأخرة.",
-                    entity_type="customer",
+                    body=f"إجماليها {sum(float(r.get('remaining_amount') or 0) for r in due_soon):,.0f} — تستحق خلال {remind_before} يومًا.",
+                    entity_type="invoice",
+                    entity_id=int(max(due_soon, key=lambda r: float(r.get("remaining_amount") or 0))["id"]),
                 )
             )
         return alerts
@@ -249,7 +288,9 @@ class NotificationService:
             return []
         low = [
             i for i in all_items
-            if str(i.get("item_type")) == "مخزون" and float(i.get("quantity") or 0) <= threshold
+            if str(i.get("item_type")) == "مخزون"
+            and not int(i.get("is_composite") or 0)
+            and float(i.get("quantity") or 0) <= threshold
         ]
         if not low:
             return []
@@ -259,7 +300,7 @@ class NotificationService:
         return [
             Alert(
                 rule_key="low_stock",
-                dedupe_key=f"low_stock:{date.today().isoformat()}",
+                dedupe_key=self._dedupe_key("low_stock", date.today(), cfg),
                 severity=rule.get("priority", "warning"),
                 title=f"{len(low)} صنف بحاجة تزويد",
                 body=names,
@@ -286,7 +327,7 @@ class NotificationService:
             return [
                 Alert(
                     rule_key="backup_missing",
-                    dedupe_key=f"backup_missing:{today.isoformat()}",
+                    dedupe_key=self._dedupe_key("backup_missing", today, cfg),
                     severity=rule.get("priority", "warning"),
                     title="لا توجد نسخة احتياطية بعد",
                     body="خذ نسخة احتياطية أولى من مركز الإدارة.",
@@ -301,7 +342,7 @@ class NotificationService:
             return [
                 Alert(
                     rule_key="backup_due",
-                    dedupe_key=f"backup_due:{today.isoformat()}",
+                    dedupe_key=self._dedupe_key("backup_due", today, cfg),
                     severity=rule.get("priority", "warning"),
                     title="حان وقت نسخة احتياطية جديدة",
                     body=f"آخر نسخة كانت منذ {days_since} يومًا.",
@@ -333,7 +374,7 @@ class NotificationService:
         return [
             Alert(
                 rule_key="license_expiry",
-                dedupe_key=f"license_expiry:{today.isoformat()}",
+                dedupe_key=self._dedupe_key("license_expiry", today, cfg),
                 severity=severity,
                 title=title,
                 body="جدّد الترخيص لتفادي توقف التفعيل.",
@@ -373,7 +414,7 @@ class NotificationService:
             return [
                 Alert(
                     rule_key="sales_drop",
-                    dedupe_key=f"sales_drop:{today.isoformat()}",
+                    dedupe_key=self._dedupe_key("sales_drop", today, cfg),
                     severity=rule.get("priority", "info"),
                     title="مبيعات اليوم أقل من المعتاد",
                     body=f"أقل من متوسط آخر 7 أيام بنسبة {drop:.0f}%.",
@@ -410,8 +451,7 @@ class NotificationService:
                 cur = conn.execute(
                     """INSERT OR IGNORE INTO notification_log
                        (dedupe_key, rule_key, severity, title, body, entity_type, entity_id)
-                       VALUES (?,?,?,?,?,?,?)""",
-                    (
+                       VALUES (?,?,?,?,?,?,?)""",                    (
                         alert.dedupe_key,
                         alert.rule_key,
                         alert.severity,
@@ -431,14 +471,91 @@ class NotificationService:
             # hours + its own delivery log, so the same alert is never sent
             # twice by any path (bell, Telegram, email, webhook, startup).
             self._external_hook(fresh)
+        if fresh and self._system_hook is not None and not self._in_quiet_hours(self.get_config()):
+            # Desktop system notifications (Windows/Linux/macOS). Quiet
+            # hours are enforced here too, not just in the external layer:
+            # an OS toast is just as intrusive as a Telegram message, and
+            # the desktop hook has no delivery log of its own. A failing
+            # hook (e.g. no Start Menu access on Windows) must never break
+            # alert recording, so it is swallowed after one attempt.
+            try:
+                self._system_hook(fresh)
+            except Exception:
+                pass
 
     def set_external_hook(self, hook: Callable[[list[Alert]], None] | None) -> None:
         """Register/unregister the external dispatch callback (set by
         AppContext.create after both services exist)."""
         self._external_hook = hook
 
+    def set_system_hook(self, hook: Callable[[list[Alert]], None] | None) -> None:
+        """Register/unregister the desktop OS-notification callback.
+
+        Wired by main.py on Windows only (see _register_desktop_notifications)
+        because that is the one desktop build where the Flet bridge ships.
+        The callback runs on the rules engine's worker thread, so it must
+        hand alerts back to the Flet event loop itself.
+        """
+        self._system_hook = hook
+
+    @staticmethod
+    def _in_quiet_hours(cfg: dict, now: datetime | None = None) -> bool:
+        """Same overnight-window semantics as ExternalNotificationService.
+
+        Kept as a tiny local copy rather than importing that service, so the
+        rules engine stays independent of the external-delivery layer.
+        """
+        quiet = cfg.get("quiet_hours") or {}
+        if quiet.get("enabled") is not True:
+            return False
+        try:
+            start = int(quiet.get("start_hour", 22)) % 24
+            end = int(quiet.get("end_hour", 8)) % 24
+        except (TypeError, ValueError):
+            return False
+        if start == end:
+            return False
+        hour = (now or datetime.now()).hour
+        return (start < end and start <= hour < end) or (start > end and (hour >= start or hour < end))
+
+    def sync_in_background(self, min_interval: float = 90.0) -> None:
+        """Run the rules engine off the UI thread, throttled.
+
+        Called on button-adjacent hot paths (every navigation refreshes the
+        bell badge). At most one pass runs at a time and at most one starts
+        per ``min_interval`` seconds, so a burst of navigations can never
+        stack up rules-engine work -- navigation stays instant while new
+        alerts still surface within the interval (the next badge refresh
+        reads what the engine recorded)."""
+        now = time.monotonic()
+        with self._sync_lock:
+            if self._sync_running or (now - self._last_sync) < float(min_interval):
+                return
+            self._sync_running = True
+
+        def _worker() -> None:
+            try:
+                self.sync()
+            except Exception:
+                # A failed rules pass must never crash a worker thread;
+                # the next navigation retries after the throttle window.
+                pass
+            finally:
+                with self._sync_lock:
+                    self._sync_running = False
+                    self._last_sync = time.monotonic()
+
+        threading.Thread(target=_worker, daemon=True, name="nano-alert-sync").start()
+
     def recent(self, limit: int = 30) -> list[dict]:
-        self.sync()
+        # Deliberate "show me the alerts" surface: refresh in the background
+        # so the panel opens immediately with what is already recorded; the
+        # newly computed rows appear the next time it is opened/refreshed.
+        self.sync_in_background(min_interval=0.0)
+        return self.history(limit)
+
+    def history(self, limit: int = 30) -> list[dict]:
+        """Return recorded alerts without scheduling a rules-engine refresh."""
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM notification_log ORDER BY created_at DESC LIMIT ?",
@@ -447,7 +564,6 @@ class NotificationService:
             return [dict(r) for r in rows]
 
     def unread_count(self) -> int:
-        self.sync()
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM notification_log WHERE read_at IS NULL"
@@ -459,8 +575,12 @@ class NotificationService:
         bell badge can reflect *how urgent* the pile-up is at a glance --
         e.g. showing red the moment even one urgent alert is unread -- 
         instead of a plain "something's unread" dot that looks the same
-        whether it's one low-priority insight or three overdue invoices."""
-        self.sync()
+        whether it's one low-priority insight or three overdue invoices.
+
+        Read-only and cheap (one grouped COUNT): the expensive rules pass
+        runs via ``sync_in_background()``, never here -- this method is on
+        the navigation hot path.
+        """
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT severity, COUNT(*) FROM notification_log WHERE read_at IS NULL GROUP BY severity"

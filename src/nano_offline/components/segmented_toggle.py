@@ -5,7 +5,8 @@ from typing import Callable, Iterable
 
 import flet as ft
 
-from nano_offline.core.theme import Colors
+from nano_offline.core.theme import Colors, weight as themed_weight
+from nano_offline.core.design.tokens import radius_for
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +67,7 @@ class SegmentedToggle(ft.Row):
                 option.label,
                 size=13,
                 color=Colors.WHITE if active else Colors.TEXT_MUTED,
-                weight=ft.FontWeight.BOLD if active else ft.FontWeight.W_500,
+                weight=themed_weight(ft.FontWeight.BOLD if active else ft.FontWeight.W_500),
             )
         )
         return ft.Container(
@@ -74,7 +75,7 @@ class SegmentedToggle(ft.Row):
             padding=ft.padding.symmetric(horizontal=16, vertical=11),
             bgcolor=Colors.PRIMARY if active else Colors.WHITE,
             border=ft.border.all(1, Colors.PRIMARY if active else Colors.BORDER),
-            border_radius=14,
+            border_radius=radius_for("lg"),
             ink=True,
             expand=True,
             animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
@@ -96,7 +97,7 @@ class SegmentedToggle(ft.Row):
             chip = self._chips[option.key]
             row = chip.content
             row.controls[-1].color = Colors.WHITE if active else Colors.TEXT_MUTED
-            row.controls[-1].weight = ft.FontWeight.BOLD if active else ft.FontWeight.W_500
+            row.controls[-1].weight = themed_weight(ft.FontWeight.BOLD if active else ft.FontWeight.W_500)
             if option.icon:
                 row.controls[0].color = Colors.WHITE if active else Colors.TEXT_MUTED
             chip.bgcolor = Colors.PRIMARY if active else Colors.WHITE

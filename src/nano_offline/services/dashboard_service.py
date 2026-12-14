@@ -11,7 +11,18 @@ class DashboardService:
         self.db = db
 
     def summary(self) -> dict:
+        from nano_offline.core import currency
+
         with self.db.connect() as conn:
+            settings = {
+                str(r["key"]): str(r["value"])
+                for r in conn.execute("SELECT key,value FROM settings").fetchall()
+            }
+            code = currency.get_display_currency(settings)
+            cur = currency.get_exchange_rate(settings)
+            inv = "1.0" if code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(invoice_exchange_rate, {cur})"
+            led = "1.0" if code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(display_rate, {cur})"
+
             sales = float(conn.execute("SELECT COALESCE(SUM(total),0) FROM invoices WHERE type='sale'").fetchone()[0])
             purchases = float(conn.execute("SELECT COALESCE(SUM(total),0) FROM invoices WHERE type='purchase'").fetchone()[0])
             cogs = float(conn.execute("SELECT COALESCE(SUM(cost_amount),0) FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE i.type='sale'").fetchone()[0])
@@ -20,8 +31,30 @@ class DashboardService:
             customer_credits = float(conn.execute("SELECT COALESCE(SUM(CASE WHEN balance<0 THEN -balance ELSE 0 END),0) FROM customers").fetchone()[0])
             payables = float(conn.execute("SELECT COALESCE(SUM(CASE WHEN balance>0 THEN balance ELSE 0 END),0) FROM suppliers").fetchone()[0])
             supplier_advances = float(conn.execute("SELECT COALESCE(SUM(CASE WHEN balance<0 THEN -balance ELSE 0 END),0) FROM suppliers").fetchone()[0])
-            inventory = float(conn.execute("SELECT COALESCE(SUM(quantity*average_cost),0) FROM items WHERE item_type='مخزون'").fetchone()[0])
+            inventory = float(conn.execute("SELECT COALESCE(SUM(quantity*average_cost),0) FROM items WHERE item_type='مخزون' AND is_composite=0").fetchone()[0])
             cash = float(conn.execute("SELECT COALESCE(SUM(debit-credit),0) FROM ledger_entries WHERE account_code='CASH'").fetchone()[0])
+
+            # Historical display (each document/posting at the rate it happened).
+            sales_disp = float(conn.execute(f"SELECT COALESCE(SUM(total*{inv}),0) FROM invoices WHERE type='sale'").fetchone()[0])
+            purchases_disp = float(conn.execute(f"SELECT COALESCE(SUM(total*{inv}),0) FROM invoices WHERE type='purchase'").fetchone()[0])
+            cogs_disp = float(conn.execute(f"SELECT COALESCE(SUM(cost_amount*{inv}),0) FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE i.type='sale'").fetchone()[0])
+            cash_disp = float(conn.execute(f"SELECT COALESCE(SUM((debit-credit)*{led}),0) FROM ledger_entries WHERE account_code='CASH'").fetchone()[0])
+            per_party = conn.execute(
+                f"""SELECT party_type, SUM((debit-credit)*{led}) AS net
+                    FROM ledger_entries
+                    WHERE party_type IS NOT NULL AND party_id IS NOT NULL
+                    GROUP BY party_type, party_id"""
+            ).fetchall()
+            recv_disp = cr_disp = pay_disp = adv_disp = 0.0
+            for r in per_party:
+                net = float(r["net"] or 0)
+                if r["party_type"] == "customer":
+                    recv_disp += net if net > 0 else 0.0
+                    cr_disp += -net if net < 0 else 0.0
+                else:
+                    pay_disp += net if net > 0 else 0.0
+                    adv_disp += -net if net < 0 else 0.0
+
             return {
                 "sales": sales,
                 "purchases": purchases,
@@ -34,6 +67,16 @@ class DashboardService:
                 "supplier_advances": supplier_advances,
                 "inventory_value": inventory,
                 "cash": cash,
+                "sales_display": sales_disp,
+                "purchases_display": purchases_disp,
+                "cogs_display": cogs_disp,
+                "net_profit_display": sales_disp - cogs_disp - expenses * (1.0 if code == currency.DISPLAY_CURRENCY_USD else cur),
+                "cash_display": cash_disp,
+                "receivables_display": recv_disp,
+                "customer_credits_display": cr_disp,
+                "payables_display": pay_disp,
+                "supplier_advances_display": adv_disp,
+                "display_currency": code,
             }
 
     def today_summary(self) -> dict:
@@ -107,7 +150,7 @@ class DashboardService:
                 FROM items it
                 LEFT JOIN inventory_movements im
                        ON im.item_id=it.id AND im.movement_type='sale' AND im.movement_date>=?
-                WHERE it.item_type='مخزون'
+                WHERE it.item_type='مخزون' AND it.is_composite=0
                 GROUP BY it.id, it.name, it.quantity, it.purchase_price, it.average_cost
                 """,
                 (start,),
@@ -166,7 +209,35 @@ class DashboardService:
         cur_to = today.isoformat()
         prev_from = (today - timedelta(days=13)).isoformat()
         prev_to = (today - timedelta(days=7)).isoformat()
+        from nano_offline.core import currency
         with self.db.connect() as conn:
+            _settings = {str(r["key"]): str(r["value"]) for r in conn.execute("SELECT key,value FROM settings").fetchall()}
+            _code = currency.get_display_currency(_settings)
+            _cur = currency.get_exchange_rate(_settings)
+            _inv = "1.0" if _code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(invoice_exchange_rate, {_cur})"
+            _exp = "1.0" if _code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(expense_exchange_rate, {_cur})"
+            _led = "1.0" if _code == currency.DISPLAY_CURRENCY_USD else f"COALESCE(display_rate, {_cur})"
+
+            def _sales_disp(d0, d1):
+                return float(conn.execute(
+                    f"SELECT COALESCE(SUM(total*{_inv}),0) FROM invoices WHERE type='sale' AND invoice_date>=? AND invoice_date<=?",
+                    (d0, d1),
+                ).fetchone()[0] or 0)
+
+            def _cogs_disp(d0, d1):
+                return float(conn.execute(
+                    f"""SELECT COALESCE(SUM(il.cost_amount*{_inv}),0)
+                        FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id
+                        WHERE i.type='sale' AND i.invoice_date>=? AND i.invoice_date<=?""",
+                    (d0, d1),
+                ).fetchone()[0] or 0)
+
+            def _expenses_disp(d0, d1):
+                return float(conn.execute(
+                    f"SELECT COALESCE(SUM(amount*{_exp}),0) FROM expenses WHERE expense_date>=? AND expense_date<=?",
+                    (d0, d1),
+                ).fetchone()[0] or 0)
+
             def _sales(d0, d1):
                 row = conn.execute(
                     "SELECT COALESCE(SUM(total),0) FROM invoices WHERE type='sale' AND invoice_date>=? AND invoice_date<=?",
@@ -199,8 +270,17 @@ class DashboardService:
                 "SELECT COALESCE(SUM(CASE WHEN balance>0 THEN balance ELSE 0 END),0) FROM customers"
             ).fetchone()[0] or 0)
             low_stock = int(conn.execute(
-                "SELECT COUNT(*) FROM items WHERE item_type='مخزون' AND quantity < 5"
+                "SELECT COUNT(*) FROM items WHERE item_type='مخزون' AND is_composite=0 AND quantity < 5"
             ).fetchone()[0] or 0)
+            sales_disp = _sales_disp(cur_from, cur_to)
+            cogs_disp = _cogs_disp(cur_from, cur_to)
+            expenses_disp = _expenses_disp(cur_from, cur_to)
+            _per = conn.execute(
+                f"""SELECT SUM((debit-credit)*{_led}) AS net FROM ledger_entries
+                    WHERE party_type='customer' AND party_id IS NOT NULL
+                    GROUP BY party_id"""
+            ).fetchall()
+            receivables_disp = sum(max(0.0, float(r["net"] or 0)) for r in _per)
         profit = sales - cogs - expenses
         change = None
         if prev_sales > 1e-9:
@@ -218,5 +298,8 @@ class DashboardService:
             "approx_profit": profit,
             "receivables": receivables,
             "low_stock_count": low_stock,
+            "sales_display": sales_disp,
+            "approx_profit_display": sales_disp - cogs_disp - expenses_disp,
+            "receivables_display": receivables_disp,
         }
 

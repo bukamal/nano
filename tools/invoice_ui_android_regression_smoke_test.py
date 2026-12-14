@@ -10,11 +10,13 @@ for token in [
     "def _show_center_error",
     "تعذر تحميل شاشة الفواتير",
     "بحث في الفواتير",
-    'filters = {"type": "all", "status": "all"}',
+    'filters = {"type": initial_type, "status": "all", "opening": "all"}',
     "def set_filter",
     "def _invoice_more_dialog",
     "فواتير مفتوحة",
-    "ft.Row(actions, spacing=8))",
+    # Invoice detail now renders through the shared detail-sheet template with
+    # a pinned footer action row instead of an inline ft.Row(actions...).
+    'actions.append(ft.FilledButton("إغلاق", on_click=close, expand=True))',
 ]:
     assert token in invoice, token
 

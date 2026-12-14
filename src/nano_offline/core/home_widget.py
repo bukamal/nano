@@ -8,7 +8,7 @@ Root cause of "الودجت لا يأخذ بياناته جيدًا من الم�
   - amounts were pushed as raw stored USD, without converting through the
     user's display-currency settings and without a currency symbol, while the
     app displays SYP (or USD) with a symbol;
-  - the header was hard-coded to "Nano | نانو" instead of the store name;
+  - the header was hard-coded to "Cashir | كاشير" instead of the store name;
   - today's invoice count and overdue totals were never pushed.
 
 home_widget_snapshot() now converts with currency.get_effective_rate() /
@@ -22,6 +22,8 @@ refresh paths never disagree.
 from datetime import datetime, timezone
 
 from nano_offline.core import currency
+from nano_offline.core.expiring import invalidate_insights
+from nano_offline.core.platform_capabilities import supports
 
 
 def home_widget_snapshot(dashboard, settings=None) -> dict:
@@ -74,7 +76,7 @@ def home_widget_snapshot(dashboard, settings=None) -> dict:
                 "FROM invoices WHERE type='sale' AND status!='cancelled' AND (total-paid_amount)>0.0001"
             ).fetchone()
             low = conn.execute(
-                "SELECT COUNT(*) AS c FROM items WHERE item_type='مخزون' AND quantity<=5"
+                "SELECT COUNT(*) AS c FROM items WHERE item_type='مخزون' AND is_composite=0 AND quantity<=5"
             ).fetchone()
         snapshot["overdue_count"] = int(overdue["c"])
         snapshot["overdue_total"] = currency.to_display(float(overdue["t"]), rate)
@@ -89,7 +91,7 @@ def _fire(page, native_files, method: str, *args) -> None:
     control. Swallows ``None`` (desktop/dev runs without the Android
     bridge) and never raises back into the caller -- the widget is a
     nice-to-have surface, not a critical path."""
-    if native_files is None or getattr(native_files, method, None) is None:
+    if not supports("home_widget") or native_files is None or getattr(native_files, method, None) is None:
         return
     page.run_task(getattr(native_files, method), *args)
 
@@ -97,7 +99,12 @@ def _fire(page, native_files, method: str, *args) -> None:
 def refresh_home_widget(page, native_files, dashboard, settings=None) -> None:
     """Immediate, app-open refresh -- a sale or voucher just posted, and
     DashboardService has fresh numbers in memory. Fire-and-forget so a
-    slow/failed push never blocks the save flow that triggered it."""
+    slow/failed push never blocks the save flow that triggered it.
+
+    Data just changed, so the dashboard's cached advisory block (owner
+    pulse / alerts / assistant decisions) is dropped here too -- called
+    after sale, voucher and expense writes and after a restore."""
+    invalidate_insights()
     snapshot = home_widget_snapshot(dashboard, settings)
     _fire(page, native_files, "push_home_widget", snapshot)
 

@@ -93,4 +93,101 @@ class SmartDateField(SelectAllTextField):
             self._user_on_change(None)
 
 
-__all__ = ["SmartDateField"]
+class DateChip(ft.Container):
+    """A compact date picker "chip": a calendar icon + the chosen date.
+
+    Replaces the wide date text boxes in the Finance/Reports toolbars. Same
+    ``.value`` contract (ISO ``YYYY-MM-DD``) so existing refresh code keeps
+    working; empty shows the label as a muted placeholder. Tapping opens the
+    native date picker.
+    """
+
+    def __init__(
+        self,
+        value: str = "",
+        *,
+        label: str = "",
+        on_change: Callable | None = None,
+        width: int = 150,
+        first_date: date | None = None,
+        last_date: date | None = None,
+    ):
+        self._user_on_change = on_change
+        self._label = label
+        self._value = (str(value) if value else "").strip()
+        self._picker = ft.DatePicker(
+            on_change=self._picked,
+            first_date=first_date or date(2015, 1, 1),
+            last_date=last_date or date(2035, 12, 31),
+        )
+        self._picker_mounted = False
+        self._text = ft.Text(
+            self._display(), size=12, weight=ft.FontWeight.W_600,
+            color=Colors.TEXT_PRIMARY if self._value else Colors.TEXT_MUTED,
+            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        super().__init__(
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.CALENDAR_MONTH_ROUNDED, size=16, color=Colors.PRIMARY),
+                    self._text,
+                ],
+                spacing=6, tight=True,
+            ),
+            padding=ft.padding.symmetric(horizontal=10, vertical=8),
+            border=ft.border.all(1, Colors.BORDER),
+            border_radius=10,
+            bgcolor=Colors.WHITE,
+            ink=True,
+            on_click=self._open,
+            tooltip=label or "اختيار تاريخ",
+            width=width,
+            alignment=ft.alignment.center_left,
+        )
+
+    def _display(self) -> str:
+        return self._value or (self._label or "اختر التاريخ")
+
+    @property
+    def value(self) -> str:
+        return self._value
+
+    @value.setter
+    def value(self, v) -> None:
+        self._value = (str(v) if v else "").strip()
+        try:
+            self._text.value = self._display()
+            self._text.color = Colors.TEXT_PRIMARY if self._value else Colors.TEXT_MUTED
+            self._text.update()
+        except Exception:
+            pass
+
+    def _open(self, _=None) -> None:
+        try:
+            if not self._picker_mounted:
+                self.page.overlay.append(self._picker)
+                self._picker_mounted = True
+                self.page.update()
+            try:
+                self._picker.value = date.fromisoformat(self._value[:10])
+            except Exception:
+                pass
+            self.page.open(self._picker)
+        except Exception:
+            pass
+
+    def _picked(self, _=None) -> None:
+        picked = self._picker.value
+        if picked is None:
+            return
+        picked_date = picked.date() if isinstance(picked, datetime) else picked
+        self.value = picked_date.isoformat()
+        try:
+            self.update()
+        except Exception:
+            pass
+        if self._user_on_change:
+            self._user_on_change(None)
+
+
+__all__ = ["SmartDateField", "DateChip"]

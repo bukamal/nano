@@ -1,5 +1,5 @@
 from __future__ import annotations
-import sys, tempfile
+import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -11,8 +11,9 @@ from nano_offline.repositories.settings_repository import SettingsRepository
 from nano_offline.services.invoice_service import InvoiceService
 from nano_offline.services.statement_service import StatementService
 from nano_offline.services.document_service import DocumentService
+from nano_offline.core.fsutil import tempdir
 
-with tempfile.TemporaryDirectory(prefix='qeid-barcode-labels-') as td:
+with tempdir(prefix='qeid-barcode-labels-') as td:
     db = Database(Path(td) / 'db.sqlite3')
     db.initialize()
 
@@ -43,7 +44,7 @@ with tempfile.TemporaryDirectory(prefix='qeid-barcode-labels-') as td:
     book_id = items.create(name='دفتر', purchase_price=1, selling_price=1.75, barcode='AAA-000-1')
     no_barcode_id = items.create(name='بدون باركود', purchase_price=1, selling_price=1)
 
-    assert settings.get('company_name', 'نانو') == 'نانو'  # seeded default
+    assert settings.get('company_name', 'كاشير') == 'كاشير'  # seeded default
     settings.set_many({
         'company_name': 'متجر النجمة',
         'invoice_color': '#7C3AED',

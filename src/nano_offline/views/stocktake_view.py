@@ -5,10 +5,12 @@ import time
 import flet as ft
 
 from nano_offline.core.toast import toast
-from nano_offline.components import SelectAllTextField, SearchSelect, SmartAmountField, empty_state
+from nano_offline.components import SelectAllTextField, SearchSelect, SmartAmountField, empty_state, wire_enter_navigation
 from nano_offline.components.buttons import inline_icon_button
 from nano_offline.core.theme import Colors
 from nano_offline.core import barcode_settings
+from nano_offline.core import privacy
+from nano_offline.core.platform_capabilities import supports
 
 DEFAULT_UNIT_NAME = "قطعة"
 
@@ -86,7 +88,7 @@ class StocktakeCenter:
         page = self.page
         started = (session.get("started_at") or "").split(".")[0]
         line_count = int(session.get("line_count") or 0)
-        dialog = ft.AlertDialog(modal=True, title=ft.Text("جلسة جرد مفتوحة"))
+        dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER, title=ft.Text("جلسة جرد مفتوحة"))
 
         def resume(_=None):
             page.close(dialog)
@@ -181,6 +183,14 @@ class StocktakeCenter:
                 last_scan_card.border = ft.border.all(1, Colors.WARNING)
                 if barcode_settings.stocktake_sound_enabled(ctx.settings):
                     self.notify("⚠ مادة خدمة", kind="warning")
+            elif status == "composite":
+                last_scan_card.content = ft.Text(
+                    f"⚠ {result['item'].get('name','')} مادة تجميعية ولا تُجرد — جرد موادها", size=12, color=Colors.WARNING_DARK
+                )
+                last_scan_card.bgcolor = Colors.WARNING_BG
+                last_scan_card.border = ft.border.all(1, Colors.WARNING)
+                if barcode_settings.stocktake_sound_enabled(ctx.settings):
+                    self.notify("⚠ مادة تجميعية", kind="warning")
             elif status == "checksum":
                 last_scan_card.content = ft.Text("⚠ أعد المسح — رقم التحقق غير صحيح", size=12, color=Colors.WARNING_DARK)
                 last_scan_card.bgcolor = Colors.WARNING_BG
@@ -260,7 +270,7 @@ class StocktakeCenter:
             )
             error_text = ft.Text("", size=11, color=Colors.DANGER)
 
-            dialog = ft.AlertDialog(modal=True, title=ft.Text("مادة جديدة"))
+            dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER, title=ft.Text("مادة جديدة"))
 
             def resume_if_needed() -> None:
                 if was_scanning:
@@ -323,6 +333,7 @@ class StocktakeCenter:
                 ft.TextButton("إلغاء", on_click=cancel),
                 ft.FilledButton("إضافة ومتابعة المسح", icon=ft.Icons.ADD, on_click=save),
             ]
+            wire_enter_navigation([name_field, price_field, sell_field], save)
             page.open(dialog)
 
         def handle_code(code: str) -> None:
@@ -406,7 +417,7 @@ class StocktakeCenter:
             self._render_review_screen()
 
         def confirm_discard(_=None):
-            dialog = ft.AlertDialog(modal=True, title=ft.Text("تجاهل الجرد؟"))
+            dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER, title=ft.Text("تجاهل الجرد؟"))
 
             def yes(_=None):
                 page.close(dialog)
@@ -423,7 +434,8 @@ class StocktakeCenter:
             page.open(dialog)
 
         scan_button = ft.FilledButton(
-            "ابدأ المسح المستمر", icon=ft.Icons.QR_CODE_SCANNER, on_click=toggle_scan, expand=True,
+            "ابدأ المسح المستمر", icon=ft.Icons.QR_CODE_SCANNER, on_click=toggle_scan,
+            expand=True, visible=supports("barcode_camera_scan"),
         )
 
         def sync_scan_button():
@@ -518,7 +530,7 @@ class StocktakeCenter:
     def _open_manual_edit(self, item_id: int, name: str, current_qty: float) -> None:
         page = self.page
         field = SelectAllTextField(label="الكمية المعدودة", value=self._qty(current_qty), keyboard_type=ft.KeyboardType.NUMBER)
-        dialog = ft.AlertDialog(modal=True, title=ft.Text(name))
+        dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER, title=ft.Text(name))
 
         def save(_=None):
             try:
@@ -537,6 +549,7 @@ class StocktakeCenter:
         def cancel(_=None):
             page.close(dialog)
 
+        wire_enter_navigation([field], save)
         dialog.content = field
         dialog.actions = [ft.TextButton("إلغاء", on_click=cancel), ft.FilledButton("حفظ", on_click=save)]
         page.open(dialog)
@@ -585,7 +598,7 @@ class StocktakeCenter:
                                 ft.Column(
                                     [
                                         ft.Text(f"{sign}{self._qty(diff)} {unit}", size=13, weight=ft.FontWeight.BOLD, color=accent),
-                                        ft.Text(f"{sign}{self.money(value_diff)}", size=11, color=accent),
+                                        ft.Text(f"{sign}{privacy.money_ctx(value_diff, self.ctx)}", size=11, color=accent),
                                     ],
                                     spacing=1, horizontal_alignment=ft.CrossAxisAlignment.END,
                                 ),
@@ -601,7 +614,7 @@ class StocktakeCenter:
             self._render_scan_screen()
 
         def do_discard(_=None):
-            dialog = ft.AlertDialog(modal=True, title=ft.Text("تجاهل الجرد؟"))
+            dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER, title=ft.Text("تجاهل الجرد؟"))
 
             def yes(_=None):
                 page.close(dialog)
@@ -617,7 +630,7 @@ class StocktakeCenter:
             page.open(dialog)
 
         def do_commit(_=None):
-            dialog = ft.AlertDialog(modal=True, title=ft.Text("اعتماد الجرد"))
+            dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER, title=ft.Text("اعتماد الجرد"))
 
             def yes(_=None):
                 page.close(dialog)

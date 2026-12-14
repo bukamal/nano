@@ -52,6 +52,8 @@ class SelectAllTextField(ft.TextField):
     def __init__(self, *args, on_focus: Callable | None = None, on_change: Callable | None = None, **kwargs):
         self._also_on_focus = on_focus
         self._also_on_change = on_change
+        # Keep any caller-supplied on_blur so we can chain it after our own.
+        self._also_on_blur = kwargs.pop("on_blur", None)
 
         # -- modern, app-wide defaults; anything the caller passes wins --
         kwargs.setdefault("filled", True)
@@ -91,9 +93,29 @@ class SelectAllTextField(ft.TextField):
             )
             kwargs["suffix"] = self._clear_button
 
-        super().__init__(*args, on_focus=self._handle_focus, on_change=self._handle_change, **kwargs)
+        super().__init__(
+            *args,
+            on_focus=self._handle_focus,
+            on_change=self._handle_change,
+            on_blur=self._handle_blur,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _set_page_text_focus(e: ft.ControlEvent | None, focused: bool) -> None:
+        # A page-level flag the shared DataGrid reads before handling keys.
+        # Without it, an armed grid steals keystrokes typed into a normal form
+        # field (e.g. the invoice "المدفوع" box) and moves focus into the grid.
+        try:
+            control = getattr(e, "control", None)
+            page = getattr(control, "page", None)
+            if page is not None:
+                page._nano_text_focus = bool(focused)
+        except Exception:
+            pass
 
     def _handle_focus(self, e: ft.ControlEvent) -> None:
+        self._set_page_text_focus(e, True)
         value = self.value or ""
         # NOTE: relies on ft.TextField.selection / ft.TextSelection
         # (present in flet==0.28.3, pinned in pyproject.toml). If a future
@@ -103,6 +125,11 @@ class SelectAllTextField(ft.TextField):
         self.update()
         if self._also_on_focus:
             self._also_on_focus(e)
+
+    def _handle_blur(self, e: ft.ControlEvent) -> None:
+        self._set_page_text_focus(e, False)
+        if self._also_on_blur:
+            self._also_on_blur(e)
 
     def _handle_change(self, e: ft.ControlEvent) -> None:
         if self._clear_button is not None:
@@ -125,4 +152,51 @@ class SelectAllTextField(ft.TextField):
             self._also_on_change(None)
 
 
-__all__ = ["SelectAllTextField"]
+class ExpandingSearchField(SelectAllTextField):
+    """A search field that is compact until focused, then widens.
+
+    Keeps toolbars tidy (no permanent wide rectangle): the empty field shows
+    at ``collapsed_width``; focusing expands it to ``expanded_width``; blurring
+    while empty returns it to the compact size. A non-empty value keeps the
+    wider size so the query stays readable.
+    """
+
+    def __init__(
+        self,
+        *args,
+        collapsed_width: int = 150,
+        expanded_width: int = 300,
+        on_focus: Callable | None = None,
+        **kwargs,
+    ):
+        self._collapsed_width = collapsed_width
+        self._expanded_width = expanded_width
+        self._user_focus = on_focus
+        kwargs.setdefault("width", collapsed_width)
+        super().__init__(
+            *args,
+            on_focus=self._expand,
+            on_blur=self._maybe_collapse,
+            **kwargs,
+        )
+
+    def _expand(self, e) -> None:
+        try:
+            if self.width != self._expanded_width:
+                self.width = self._expanded_width
+                self.update()
+        except Exception:
+            pass
+        if self._user_focus:
+            self._user_focus(e)
+
+    def _maybe_collapse(self, e) -> None:
+        try:
+            if not (self.value or "").strip():
+                self.width = self._collapsed_width
+                self.update()
+        except Exception:
+            pass
+
+
+__all__ = ["SelectAllTextField", "ExpandingSearchField"]

@@ -9,7 +9,15 @@ admin = (root / "src/nano_offline/views/admin_view.py").read_text(encoding="utf-
 shell = main + "\n" + login
 for needle in ["إنشاء المدير الأول", "تسجيل الدخول المحلي", "actions = {", "allowed_keys", "session.can(k)", "AdminCenter"]:
     assert needle in shell, needle
-for needle in ["المستخدمون المحليون", "النسخ الاحتياطي والاسترجاع", "سجل التدقيق", "create_backup", "restore_backup"]:
+for needle in ["المستخدمون المحليون", "النسخ الاحتياطي والاسترجاع", "سجل التدقيق", "create_backup", "open_restore_dialog", "import_external_backup", "RestoreFlow"]:
     assert needle in admin, needle
-assert ("التفعيل الأونلاين فقط" in admin) or ("نفس سيرفر هوى الشام" in admin)
+assert "ترخيص كاشير" in admin
+assert "audit_rows_view = DataGrid(" in admin
+assert "users_grid = DataGrid(" in admin and "backup_grid = DataGrid(" in admin
+assert "section_nav," in admin and "_render_section_nav()" in admin
+assert '"notifications": self._section(' in admin
+assert '("notifications", "الإشعارات"' in admin
+assert "notification_center=notification_center" in main
+assert "audit_rows_view.on_row_menu" in admin and "on_row_menu=lambda row: user_row_menu(row)" in admin
+assert "RibbonAction" not in admin and "تحميل المزيد" in admin
 print("phase5_admin_ui_contract_smoke_test passed")

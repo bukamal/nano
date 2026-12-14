@@ -3,9 +3,11 @@ from __future__ import annotations
 import flet as ft
 
 from nano_offline.core.toast import toast
+from nano_offline.core import branding
 from nano_offline.core import sound as sound_engine
 
-from nano_offline.components import PatternPad, SelectAllTextField
+from nano_offline.components import PatternPad, SelectAllTextField, auth_scaffold
+from nano_offline.components import sheets
 from nano_offline.version import APP_VERSION
 from nano_offline.core.theme import Colors, Radius, Shadow, STATUS_STYLES
 
@@ -26,18 +28,17 @@ class LoginGate:
         self.page = page
         self.ctx = ctx
         self.on_success = on_success
-        self.first_run = not ctx.auth.has_users()
+        self.remote = getattr(ctx.auth, "is_remote", False)
+        self.first_run = not self.remote and not ctx.auth.has_users()
         self.remembered = ctx.auth.remembered_username() if not self.first_run else ""
         self._step = 0  # first-run wizard only: 0 = account, 1 = password
         self._quick_kind: str | None = None
         self._card: ft.Container | None = None
 
-        # -- responsive sizing: the card caps at 420 on wide/desktop windows
-        # but shrinks to fit narrow phone screens (page.width is already
-        # used the same way for the desktop-shell check in main.py), and
-        # every fixed-width child inside the card is derived from it so
-        # nothing (fields, buttons, the status pill) can end up wider than
-        # the card itself and clip off-screen. --
+        # -- responsive sizing: the card caps at 420 but shrinks if the
+        # window is narrower, and every fixed-width child inside the card is
+        # derived from it so nothing (fields, buttons, the status pill) can
+        # end up wider than the card and clip off-screen. --
         self._card_width = min(420, page.width - 32) if page.width else 420
         self._content_width = max(240, self._card_width - 52)
 
@@ -103,7 +104,7 @@ class LoginGate:
             expand=True,
             height=50,
             border_radius=Radius.MD,
-            gradient=ft.LinearGradient(colors=[Colors.PRIMARY, Colors.PURPLE_LIGHT], begin=ft.alignment.center_left, end=ft.alignment.center_right),
+            gradient=ft.LinearGradient(colors=[Colors.BRAND_START, Colors.BRAND_MID, Colors.BRAND_CYAN], begin=ft.alignment.center_left, end=ft.alignment.center_right),
             shadow=ft.BoxShadow(blur_radius=18, spread_radius=0, color=Colors.PRIMARY_BORDER, offset=ft.Offset(0, 6)),
             alignment=ft.alignment.center,
             ink=True,
@@ -180,7 +181,7 @@ class LoginGate:
     # -- quick-login chip -------------------------------------------------
 
     def _refresh_quick(self, _=None) -> None:
-        if self.first_run:
+        if self.first_run or self.remote:
             self.quick_chip.visible = False
             self.page.update()
             return
@@ -342,12 +343,12 @@ class LoginGate:
         # top corners, icon bubble + title/subtitle, LG shadow) so quick
         # login uses the same modal language as the rest of the app instead
         # of a bare AlertDialog.
-        sheet = ft.BottomSheet(content=ft.Container(), is_scroll_controlled=True, enable_drag=True, maintain_bottom_view_insets_padding=True)
+        sheet, sheet_w = sheets.new_desktop_sheet(self.page)
         icon_bubble = ft.Container(ft.Icon(icon, color=icon_color, size=24), width=48, height=48, alignment=ft.alignment.center, bgcolor=icon_bg, border_radius=Radius.MD)
-        sheet.content = ft.Container(
+        sheet.content = sheets.sheet_frame(
             ft.Column(
                 [
-                    ft.Row([ft.Container(width=44, height=5, bgcolor=Colors.BORDER_STRONG, border_radius=10)], alignment=ft.MainAxisAlignment.CENTER),
+                    ft.Row([sheets.sheet_handle()], alignment=ft.MainAxisAlignment.CENTER),
                     ft.Row(
                         [icon_bubble, ft.Column([ft.Text(title, size=18, weight=ft.FontWeight.BOLD), ft.Text(subtitle, size=11, color=Colors.TEXT_SECONDARY)], spacing=1, expand=True)],
                         spacing=12,
@@ -360,11 +361,9 @@ class LoginGate:
                 spacing=16,
                 tight=True,
                 scroll=ft.ScrollMode.AUTO,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
-            padding=ft.padding.only(left=20, right=20, top=12, bottom=26),
-            bgcolor=Colors.WHITE,
-            border_radius=ft.border_radius.only(top_left=28, top_right=28),
-            shadow=Shadow.LG,
+            width=sheet_w,
         )
         self.page.open(sheet)
         return sheet
@@ -408,7 +407,8 @@ class LoginGate:
                 ],
                 spacing=2,
             )
-            self._body.controls = [self.username, self.quick_chip, self.password, toggles]
+            self._body.controls = ([self.username, self.password] if self.remote else
+                                   [self.username, self.quick_chip, self.password, toggles])
             self._submit_label.value = "دخول بكلمة المرور"
             self._submit_icon.name = ft.Icons.LOGIN_ROUNDED
             self.back_button.visible = False
@@ -435,17 +435,76 @@ class LoginGate:
                 if (self.password.value or "") != (self.confirm.value or ""):
                     raise ValueError("تأكيد كلمة المرور غير مطابق")
                 self.ctx.auth.create_initial_admin(self.username.value or "", self.full_name.value or "", self.password.value or "")
-            self.ctx.auth.login(
+            session = self.ctx.auth.login(
                 self.username.value or "",
                 self.password.value or "",
                 remember_login=bool(self.stay_signed_switch.value),
                 remember_username=bool(self.remember_name_switch.value),
             )
+            if session.must_change_password:
+                self._force_password_change(session, self.password.value or "")
+                return
             sound_engine.play(self.page, "login")
             self.on_success()
         except Exception as exc:
             self._set_busy(False)
             self._set_status("error", str(exc))
+
+    def _force_password_change(self, session, current_password: str) -> None:
+        style = self._field_style()
+        new_password = SelectAllTextField(
+            label="كلمة المرور الجديدة (8 أحرف على الأقل)", password=True,
+            can_reveal_password=True, prefix_icon=ft.Icons.PASSWORD_ROUNDED, **style,
+        )
+        confirm_password = SelectAllTextField(
+            label="تأكيد كلمة المرور الجديدة", password=True,
+            can_reveal_password=True, prefix_icon=ft.Icons.PASSWORD_ROUNDED, **style,
+        )
+        message = ft.Text("", size=11, color=Colors.DANGER_DARK)
+
+        def submit(_=None):
+            try:
+                if (new_password.value or "") != (confirm_password.value or ""):
+                    raise ValueError("تأكيد كلمة المرور غير مطابق")
+                self.ctx.auth.change_own_password(current_password, new_password.value or "")
+                self.page.close(dialog)
+                sound_engine.play(self.page, "login")
+                self.on_success()
+            except Exception as exc:
+                message.value = str(exc)
+                self.page.update()
+
+        def leave(_=None):
+            self.ctx.auth.logout()
+            self.page.close(dialog)
+            self._set_busy(False)
+            self._set_status("error", "يجب تغيير كلمة المرور قبل المتابعة")
+            self.password.value = ""
+            self.page.update()
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("تغيير كلمة المرور مطلوب"),
+            content=ft.Column(
+                [
+                    ft.Text(
+                        "هذا الحساب مُعدّ لإجبار تغيير كلمة المرور عند أول دخول. "
+                        "اختر كلمة مرور جديدة للمتابعة.",
+                        size=12, color=Colors.TEXT_SECONDARY,
+                    ),
+                    new_password,
+                    confirm_password,
+                    message,
+                ],
+                spacing=10, tight=True, width=340,
+            ),
+            actions=[
+                ft.TextButton("تسجيل الخروج", on_click=leave),
+                ft.FilledButton("حفظ ومتابعة", icon=ft.Icons.SAVE_OUTLINED, on_click=submit),
+            ],
+        )
+        self.page.open(dialog)
+        self.page.update()
 
     # -- entry point ----------------------------------------------------------
 
@@ -464,17 +523,21 @@ class LoginGate:
             height=112,
             alignment=ft.alignment.center,
             border_radius=32,
-            gradient=ft.LinearGradient(colors=[Colors.PRIMARY, Colors.PURPLE_LIGHT], begin=ft.alignment.top_left, end=ft.alignment.bottom_right),
+            gradient=ft.LinearGradient(colors=[Colors.BRAND_START, Colors.BRAND_MID, Colors.BRAND_CYAN], begin=ft.alignment.top_left, end=ft.alignment.bottom_right),
             shadow=ft.BoxShadow(blur_radius=28, spread_radius=2, color=Colors.PRIMARY_BORDER, offset=ft.Offset(0, 10)),
         )
         subtitle = "إنشاء المدير الأول" if self.first_run else "تسجيل الدخول المحلي"
+        if self.remote:
+            subtitle = "تسجيل الدخول إلى الخادم"
         security_note = ft.Text(
+            "أدخل اسم المستخدم وكلمة المرور لحسابك على الخادم." if self.remote else
             "يمكن تفعيل PIN أو نمط من قسم الأمان بعد تسجيل الدخول. كلمة المرور لا تُحفظ كنص صريح.",
             size=11,
             color=Colors.TEXT_SECONDARY,
             text_align=ft.TextAlign.CENTER,
         )
         trust_note = ft.Text(
+            "يتطلب الوصول إلى بيانات العمل اتصالًا بالخادم. لا تُحفظ جلسة الدخول بعد إغلاق التطبيق." if self.remote else
             "كل المستخدمين والبيانات محليون على هذا الجهاز. لا يعتمد التشغيل المحاسبي على خدمات خارجية أو قاعدة بيانات أونلاين.",
             size=11,
             color=Colors.TEXT_SECONDARY,
@@ -489,7 +552,7 @@ class LoginGate:
             ft.Column(
                 [
                     icon_badge,
-                    ft.Text("Nano | نانو", size=24, weight=ft.FontWeight.BOLD, color=Colors.PRIMARY_DARK),
+                    ft.Text(branding.APP_BRAND, size=24, weight=ft.FontWeight.BOLD, color=Colors.PRIMARY_DARK),
                     ft.Text(subtitle, size=12, color=Colors.TEXT_MUTED),
                     self.step_dots,
                     self._body,
@@ -519,15 +582,10 @@ class LoginGate:
         )
         self._card = card
 
-        background = ft.Container(
-            ft.Column([card], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-            expand=True,
-            padding=16,
-            alignment=ft.alignment.center,
-            gradient=ft.LinearGradient(colors=[Colors.PRIMARY_BG, Colors.BACKGROUND, Colors.BACKGROUND], begin=ft.alignment.top_center, end=ft.alignment.bottom_center),
-        )
-
-        self.page.add(ft.SafeArea(background, expand=True))
+        # Shared responsive scaffold: a single centred card on phones, a
+        # brand-panel + form split on wide/desktop windows (same shell as
+        # ActivationGate, so the two gates read as one flow).
+        self.page.add(ft.SafeArea(auth_scaffold(self.page, card), expand=True))
         self.page.update()
         card.opacity = 1
         card.scale = 1

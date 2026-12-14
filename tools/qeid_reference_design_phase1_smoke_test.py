@@ -6,13 +6,12 @@ invoice = (ROOT / "src/nano_offline/views/invoice_view.py").read_text(encoding="
 dashboard = (ROOT / "src/nano_offline/views/dashboard_view.py").read_text(encoding="utf-8")
 
 for token in [
-    "sale_fab",
-    'mobile_item("dashboard", "الرئيسية"',
-    'mobile_item("items", "المواد"',
-    'mobile_item("invoices", "الفواتير"',
-    'mobile_item("more", "المزيد"',
-    'ft.Text("نظام المحاسبة الذكي"',
-    'def show_more',
+    # Desktop-only shell: ribbon navigation replaces the mobile bottom bar.
+    "CommandBar",
+    "RibbonTab",
+    "_section_actions",
+    "command_bar",
+    "branding.APP_TAGLINE",
 ]:
     assert token in main, token
 
@@ -20,19 +19,23 @@ for token in [
 # as part of the 2026-08 refactor that split main.py's view closures into
 # Center classes; same functional guarantee, new location.
 for token in [
-    'ft.Text("إجراءات سريعة"',
-    'ft.Text("آخر الفواتير"',
+    # Dashboard redesign (2026-08): quick actions became a thin icon strip
+    # (no "إجراءات سريعة" header) and the smart surfaces merged into one
+    # "ذكاء الأعمال" card. Pin the section titles that remain.
+    '"ذكاء الأعمال"',
+    '"المبيعات والمشتريات"',
+    '"آخر الفواتير"',
     '"استمر بأداء عملك — لا توجد تنبيهات مهمة حاليًا."',
 ]:
     assert token in dashboard, token
 
 for token in [
     'label="بحث في الفواتير"',
-    'filters = {"type": "all", "status": "all"}',
+    'filters = {"type": initial_type, "status": "all", "opening": "all"}',
     'chip("مبيعات"',
     'chip("مشتريات"',
     'action_label="بيع جديد"',
-    'mini_action("شراء جديد"',
+    "def show_editor",
 ]:
     assert token in invoice, token
 

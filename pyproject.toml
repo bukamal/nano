@@ -110,7 +110,7 @@ copyright = "Copyright © 2026"
 # Kept in lock-step with version.py:BUILD_NUMBER by
 # tools/version_consistency_smoke_test.py (build_number has no dynamic form
 # in [tool.flet], so the contract test is what enforces it).
-build_number = 48
+build_number = 184
 android_permissions = [
   "android.permission.INTERNET",
   "android.permission.CAMERA",
@@ -134,14 +134,14 @@ path = "src"
 module = "main"
 
 [tool.flet.splash]
-color = "#0F766E"
-dark_color = "#115E59"
+color = "#0C264A"
+dark_color = "#081A33"
 android = true
 ios = true
 web = true
 
 [tool.flet.android]
-adaptive_icon_background = "#0F766E"
+adaptive_icon_background = "#0C264A"
 
 [tool.flet.android.manifest_application]
 allowBackup = "false"

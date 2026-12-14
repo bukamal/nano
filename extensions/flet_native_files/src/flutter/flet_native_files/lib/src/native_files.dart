@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:local_notifier/local_notifier.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
@@ -26,6 +27,43 @@ import 'package:sqlite3/sqlite3.dart' hide Row;
 import 'package:workmanager/workmanager.dart';
 
 import 'sound_pool.dart';
+
+// -- HTML -> PDF capability --------------------------------------------------
+//
+// `Printing.convertHtml` is the only way this bridge turns the documents
+// built by Python's DocumentService (invoice/receipt/statement HTML, with CSS
+// grid + flex, rounded cards, SVG barcodes and RTL Arabic) into PDF bytes.
+//
+// The `printing` plugin only implements that conversion natively on Android
+// (android/.../PrintingHandler.java, `case "convertHtml"`), iOS and macOS
+// (PrintingPlugin.swift). Its Windows and Linux plugins never implemented it:
+// their method-call handler only knows printPdf / sharePdf / listPrinters /
+// rasterPdf / printingInfo, and every other name falls through to
+// result->NotImplemented(). Calling convertHtml there is answered with
+//     MissingPluginException(No implementation found for method convertHtml
+//     on channel net.nfet_printing)
+// which is what used to surface on the Windows desktop build whenever the
+// user printed or shared a document as PDF.
+//
+// PrintingInfo.canConvertHtml is deliberately NOT used to detect this: neither
+// the Windows nor the Android plugin puts a "canConvertHtml" key in its
+// printingInfo map, so PrintingInfo.fromMap's `?? false` makes it read back
+// false on Android too -- i.e. it would wrongly disable the one platform where
+// native conversion does work. The platform list below is therefore written
+// out explicitly, mirroring the three native handlers that exist.
+///
+/// True on the platforms whose `printing` plugin actually implements
+/// `convertHtml`; false on Windows/Linux, which need the browser fallback
+/// implemented in `_FletNativeFilesControlState._openInBrowser`.
+bool get nativeHtmlToPdfSupported =>
+    Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+
+PdfPageFormat _printPageFormat(Map<dynamic, dynamic> args) {
+  if (args['paper_layout'] != 'roll') return PdfPageFormat.a4;
+  final requestedWidth = int.tryParse('${args['roll_width_mm'] ?? ''}');
+  final width = requestedWidth == 58 ? 58 : 80;
+  return PdfPageFormat(width * PdfPageFormat.mm, double.infinity, marginAll: 0);
+}
 
 // -- Closed-app smart notifications ----------------------------------------
 //
@@ -116,6 +154,53 @@ Future<void> _showLocalTestNotification({required String title, required String 
       ),
     ),
   );
+}
+
+// -- Desktop (Windows/Linux/macOS) system notifications --------------------
+//
+// Android's closed-app path above cannot cover the Windows build: there is
+// no WorkManager, and the app only exists while its Python process runs.
+// What *is* possible on desktop is a real OS notification while Cashir is
+// open (the in-app rules engine already runs on navigation / the settings
+// test), so that is what local_notifier provides here. Windows only shows
+// toasts for apps that have a Start Menu shortcut, which is why setup()
+// uses ShortcutPolicy.requireCreate instead of the fire-and-forget default.
+bool _desktopNotifierReady = false;
+bool _desktopNotifierUnavailable = false;
+
+Future<bool> _ensureDesktopNotifierInitialized() async {
+  if (_desktopNotifierReady) return true;
+  if (_desktopNotifierUnavailable) return false;
+  if (Platform.isAndroid || Platform.isIOS) return false;
+  try {
+    await localNotifier.setup(
+      appName: 'Cashir',
+      shortcutPolicy: ShortcutPolicy.requireCreate,
+    );
+    _desktopNotifierReady = true;
+    return true;
+  } catch (error) {
+    // Missing Start Menu access, a locked-down desktop, or a Linux session
+    // without a notification daemon -- all recoverable by simply not
+    // showing the toast; never let it break the caller.
+    _desktopNotifierUnavailable = true;
+    debugPrint('nano desktop notifications unavailable: $error');
+    return false;
+  }
+}
+
+/// Post one OS-level notification on desktop. Throws when the platform has
+/// no usable notifier, so the Python caller can report a truthful failure
+/// instead of a silent no-op.
+Future<void> _showDesktopNotification({required String title, required String body}) async {
+  if (!await _ensureDesktopNotifierInitialized()) {
+    throw StateError('إشعارات النظام غير متاحة على هذا الجهاز');
+  }
+  final notification = LocalNotification(
+    title: title.isEmpty ? 'إشعار اختبار' : title,
+    body: body.isEmpty ? 'وصل هذا الإشعار بنجاح -- نظام التنبيهات يعمل.' : body,
+  );
+  await notification.show();
 }
 
 /// Entry point for the background isolate WorkManager spins up. Must stay
@@ -236,7 +321,7 @@ List<_NativeAlert> _checkBackup(Database db, Map<String, dynamic> config) {
   final rows = db.select("SELECT value FROM settings WHERE key = 'last_backup_at'");
   // No recorded backup yet (brand-new install) -- the in-app dashboard
   // already nudges a first-time user toward backing up; no need to also
-  // wake their phone about it before they've even opened Nano once.
+  // wake their phone about it before they've even opened Cashir once.
   if (rows.isEmpty) return const [];
   final lastBackup = DateTime.tryParse(rows.first['value'] as String? ?? '');
   if (lastBackup == null) return const [];
@@ -471,11 +556,15 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
     return out.path;
   }
 
-  Future<File> createPdfFile(String html, String requestedName) async {
+  Future<File> createPdfFile(
+    String html,
+    String requestedName,
+    PdfPageFormat format,
+  ) async {
     if (html.isEmpty) {
       throw Exception('محتوى التقرير فارغ');
     }
-    final bytes = await Printing.convertHtml(format: PdfPageFormat.a4, html: html);
+    final bytes = await Printing.convertHtml(format: format, html: html);
     final dir = await getTemporaryDirectory();
     var safeName = requestedName.trim().isEmpty ? 'nano-report.pdf' : requestedName.trim();
     if (!safeName.toLowerCase().endsWith('.pdf')) safeName = '$safeName.pdf';
@@ -486,6 +575,181 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
       throw Exception('تعذر إنشاء ملف PDF');
     }
     return out;
+  }
+
+  /// Write the document to a temp `.html` file. The markup Python sends is
+  /// self-contained -- inline `<style>`, `<meta charset="utf-8">`, and the
+  /// company logo as a base64 data URI -- so the file renders identically no
+  /// matter which directory or browser picks it up, with no network needed.
+  Future<File> _writeHtmlTempFile(String html, String requestedName) async {
+    if (html.isEmpty) {
+      throw Exception('محتوى التقرير فارغ');
+    }
+    var name = requestedName.trim().isEmpty ? 'nano-report' : requestedName.trim();
+    if (name.toLowerCase().endsWith('.pdf')) {
+      name = name.substring(0, name.length - 4);
+    }
+    if (!name.toLowerCase().endsWith('.html')) name = '$name.html';
+    name = name.replaceAll(RegExp(r'[^A-Za-z0-9._\-\u0600-\u06FF]'), '_');
+    final dir = await getTemporaryDirectory();
+    final out = File('${dir.path}/nano_doc_${DateTime.now().millisecondsSinceEpoch}_$name');
+    await out.writeAsString(html, flush: true, encoding: utf8);
+    return out;
+  }
+
+  /// Hand a file to the OS default handler (the user's browser).
+  ///
+  /// This is the Windows/Linux stand-in for native HTML->PDF: the same engine
+  /// that `convertHtml` uses on Android (Chromium/WebView) renders the page on
+  /// desktop, so the Arabic RTL layout, the CSS grid metric cards and the SVG
+  /// barcodes all come out looking exactly like the mobile print -- and the
+  /// user finishes the job with the browser's own Print / "Save as PDF".
+  Future<void> _openInBrowser(File file) async {
+    final path = file.path;
+    if (Platform.isWindows) {
+      // `start` treats a leading quoted argument as the window title, so the
+      // empty string must stay in place before the real target.
+      await Process.start('cmd.exe', ['/c', 'start', '', path]);
+    } else if (Platform.isMacOS) {
+      await Process.start('open', [path]);
+    } else {
+      await Process.start('xdg-open', [path]);
+    }
+  }
+
+  Future<String?> _findPrintBrowser() async {
+    if (!Platform.isWindows) return null;
+    final env = Platform.environment;
+    final roots = <String?>[
+      env['ProgramFiles'],
+      env['ProgramFiles(x86)'],
+      env['ProgramW6432'],
+      env['LOCALAPPDATA'],
+    ];
+    final relative = <String>[
+      r'Microsoft\Edge\Application\msedge.exe',
+      r'Google\Chrome\Application\chrome.exe',
+    ];
+    for (final root in roots) {
+      if (root == null || root.isEmpty) continue;
+      for (final suffix in relative) {
+        final candidate = File('$root\\$suffix');
+        if (await candidate.exists()) return candidate.path;
+      }
+    }
+    return null;
+  }
+
+  Future<File> _renderPdfWithBrowser(File html, String requestedName) async {
+    final browser = await _findPrintBrowser();
+    if (browser == null) {
+      throw Exception('متصفح Edge أو Chrome غير متوفر لإنشاء ملف الطباعة');
+    }
+    final dir = await getTemporaryDirectory();
+    var safeName = requestedName.trim().isEmpty ? 'nano-print' : requestedName.trim();
+    if (safeName.toLowerCase().endsWith('.pdf')) {
+      safeName = safeName.substring(0, safeName.length - 4);
+    }
+    safeName = safeName.replaceAll(RegExp(r'[^A-Za-z0-9._\-\u0600-\u06FF]'), '_');
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final pdf = File('${dir.path}/nano_print_${stamp}_$safeName.pdf');
+    final modes = <String>['--headless=new', '--headless'];
+    for (var i = 0; i < modes.length; i++) {
+      final profile = Directory('${dir.path}/nano_print_profile_${stamp}_$i');
+      await profile.create(recursive: true);
+      try {
+        final result = await Process.run(
+          browser,
+          <String>[
+            modes[i],
+            '--disable-gpu',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-extensions',
+            '--disable-background-networking',
+            '--disable-sync',
+            '--metrics-recording-only',
+            '--mute-audio',
+            '--hide-scrollbars',
+            '--run-all-compositor-stages-before-draw',
+            '--virtual-time-budget=2500',
+            '--user-data-dir=${profile.path}',
+            '--no-pdf-header-footer',
+            '--print-to-pdf=${pdf.path}',
+            Uri.file(html.path).toString(),
+          ],
+        ).timeout(const Duration(seconds: 45));
+        if (result.exitCode == 0 && await pdf.exists() && await pdf.length() > 0) {
+          return pdf;
+        }
+      } on TimeoutException {
+        // Try the next headless mode before reporting a failure.
+      } finally {
+        try {
+          await profile.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    try {
+      await pdf.delete();
+    } catch (_) {}
+    throw Exception('تعذر إنشاء ملف الطباعة عبر المتصفح');
+  }
+
+  Future<void> _printHtmlDirect(File html, String docName, PdfPageFormat format, {String? printerName}) async {
+    final pdf = await _renderPdfWithBrowser(html, docName);
+    try {
+      final bytes = await pdf.readAsBytes();
+      final printers = await Printing.listPrinters();
+      Printer? printer;
+      // A requested printer name wins (case-insensitive exact match), so a
+      // section can target its own installed Windows printer.
+      final wanted = (printerName ?? '').trim().toLowerCase();
+      if (wanted.isNotEmpty) {
+        for (final item in printers) {
+          if (item.isAvailable && item.name.toLowerCase() == wanted) {
+            printer = item;
+            break;
+          }
+        }
+      }
+      if (printer == null) {
+        for (final item in printers) {
+          if (item.isDefault && item.isAvailable) {
+            printer = item;
+            break;
+          }
+        }
+      }
+      if (printer == null) {
+        for (final item in printers) {
+          if (item.isAvailable) {
+            printer = item;
+            break;
+          }
+        }
+      }
+      if (printer == null) {
+        throw Exception('لا توجد طابعة متاحة');
+      }
+      final printFormat = format.height.isFinite
+          ? format
+          : PdfPageFormat(format.width, PdfPageFormat.a4.height, marginAll: 0);
+      final printed = await Printing.directPrintPdf(
+        printer: printer,
+        name: docName,
+        format: printFormat,
+        usePrinterSettings: true,
+        onLayout: (_) async => bytes,
+      );
+      if (!printed) {
+        throw Exception('لم تُرسل الطباعة إلى الطابعة');
+      }
+    } finally {
+      try {
+        await pdf.delete();
+      } catch (_) {}
+    }
   }
 
   Future<String?> handleMethod(String method, Map<String, String> args) async {
@@ -511,6 +775,42 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
             'extension': file.extension,
           });
 
+        case 'save_file':
+          final sourcePath = args['path'] ?? '';
+          if (sourcePath.isEmpty || !await File(sourcePath).exists()) {
+            return 'error:الملف غير موجود';
+          }
+          final source = File(sourcePath);
+          final bytes = await source.readAsBytes();
+          final requested = (args['filename'] ?? '').trim().isEmpty
+              ? source.uri.pathSegments.last
+              : args['filename']!.trim();
+          final extension = requested.contains('.')
+              ? requested.split('.').last.toLowerCase()
+              : '';
+          final saved = await FilePicker.platform.saveFile(
+            dialogTitle: (args['dialog_title'] ?? '').isEmpty
+                ? 'حفظ الملف'
+                : args['dialog_title'],
+            fileName: requested,
+            initialDirectory: (args['initial_directory'] ?? '').isEmpty
+                ? null
+                : args['initial_directory'],
+            type: extension.isEmpty ? FileType.any : FileType.custom,
+            allowedExtensions: extension.isEmpty ? null : <String>[extension],
+            bytes: bytes,
+            lockParentWindow: true,
+          );
+          if (saved == null || saved.isEmpty) return 'cancelled';
+          final savedUri = Uri.tryParse(saved);
+          final savedName =
+              saved.contains('://') &&
+                  savedUri != null &&
+                  savedUri.pathSegments.isNotEmpty
+              ? Uri.decodeComponent(savedUri.pathSegments.last)
+              : saved.split(Platform.pathSeparator).last;
+          return jsonEncode({'path': saved, 'name': savedName});
+
         case 'share_file':
           final path = args['path'] ?? '';
           if (path.isEmpty || !await File(path).exists()) return 'error:الملف غير موجود';
@@ -524,14 +824,59 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
         case 'print_html':
           final html = args['html'] ?? '';
           if (html.isEmpty) return 'error:محتوى التقرير فارغ';
+          final docName = (args['name'] ?? 'nano-report').isEmpty ? 'nano-report' : args['name']!;
+          final direct = args['direct'] == '1';
+          final printerName = args['printer_name'];
+          if (!nativeHtmlToPdfSupported) {
+            if (direct && Platform.isWindows) {
+              final htmlFile = await _writeHtmlTempFile(html, docName);
+              try {
+                await _printHtmlDirect(htmlFile, docName, _printPageFormat(args), printerName: printerName);
+              } finally {
+                try {
+                  await htmlFile.delete();
+                } catch (_) {}
+              }
+              return 'ok';
+            }
+            // Windows/Linux: hand the document to the browser instead of
+            // asking a platform that never implemented convertHtml.
+            await _openInBrowser(await _writeHtmlTempFile(html, docName));
+            return 'ok';
+          }
           await Printing.layoutPdf(
-            name: (args['name'] ?? 'nano-report').isEmpty ? 'nano-report' : args['name']!,
+            name: docName,
+            format: _printPageFormat(args),
             onLayout: (PdfPageFormat format) => Printing.convertHtml(format: format, html: html),
           );
           return 'ok';
 
+        case 'list_printers':
+          try {
+            final printers = await Printing.listPrinters();
+            final names = printers
+                .where((p) => p.isAvailable)
+                .map((p) => p.name)
+                .where((n) => n.trim().isNotEmpty)
+                .toList();
+            return jsonEncode(names);
+          } catch (e) {
+            return 'error:$e';
+          }
+
         case 'create_pdf':
-          final file = await createPdfFile(args['html'] ?? '', args['filename'] ?? 'nano-report.pdf');
+          final pdfHtml = args['html'] ?? '';
+          if (!nativeHtmlToPdfSupported) {
+            await _openInBrowser(await _writeHtmlTempFile(pdfHtml, args['filename'] ?? 'nano-report.pdf'));
+            // Sentinel, not a path: there is no PDF to hand to share_file.
+            // Python maps it to "already delivered to the browser".
+            return 'browser';
+          }
+          final file = await createPdfFile(
+            pdfHtml,
+            args['filename'] ?? 'nano-report.pdf',
+            _printPageFormat(args),
+          );
           return file.path;
 
         case 'capture_receipt':
@@ -622,28 +967,60 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
           }
           return 'ok';
 
+        case 'show_system_notification':
+          // Desktop counterpart to the Android notification path: a real
+          // OS toast (Windows Action Center / libnotify / macOS) for the
+          // app-open alerts. Android/iOS use flutter_local_notifications
+          // instead, so they report unsupported rather than silently doing
+          // nothing.
+          if (Platform.isAndroid || Platform.isIOS) return 'unsupported';
+          try {
+            await _showDesktopNotification(
+              title: args['title'] ?? '',
+              body: args['body'] ?? '',
+            );
+            return 'ok';
+          } catch (error) {
+            debugPrint('nano system notification failed: $error');
+            return 'error:$error';
+          }
+
         case 'send_test_notification':
-          // Fires one real Android notification through the exact same
-          // channel/plugin instance the closed-app background check uses
-          // (kNotifyChannelId / _localNotifications), so "it worked here"
-          // actually means the real alert channel is reachable -- not just
-          // that some other, unrelated notification path works. No-op on
-          // iOS/desktop/web, same as the rest of this bridge.
-          if (!Platform.isAndroid) return 'ok';
-          await _showLocalTestNotification(
-            title: args['title'] ?? '',
-            body: args['body'] ?? '',
-          );
-          return 'ok';
+          // Fires one real system notification right now: on Android through
+          // the exact same channel/plugin instance the closed-app background
+          // check uses (kNotifyChannelId / _localNotifications), on desktop
+          // through local_notifier. So "it worked here" actually means the
+          // real alert path is reachable, not just some unrelated notification
+          // shim. iOS is the only unsupported target.
+          if (Platform.isAndroid) {
+            await _showLocalTestNotification(
+              title: args['title'] ?? '',
+              body: args['body'] ?? '',
+            );
+            return 'ok';
+          }
+          if (Platform.isIOS) return 'unsupported';
+          try {
+            await _showDesktopNotification(
+              title: args['title'] ?? '',
+              body: args['body'] ?? '',
+            );
+            return 'ok';
+          } catch (error) {
+            debugPrint('nano test notification failed: $error');
+            return 'error:$error';
+          }
 
         case 'schedule_test_notification':
           // The "close the app and wait" variant of the test above: same
           // notification, but fired later by a one-off WorkManager task
           // instead of immediately -- so it can actually prove delivery
           // works while the app is fully closed, which send_test_notification
-          // (fired synchronously, app still open) cannot. No-op on
-          // iOS/desktop/web, same as the rest of this bridge.
-          if (!Platform.isAndroid) return 'ok';
+          // (fired synchronously, app still open) cannot. WorkManager only
+          // exists on Android; desktop must report that explicitly (not a
+          // fake 'ok') so the settings screen never promises a delayed
+          // notification that will never arrive.
+          if (!Platform.isAndroid) return 'unsupported';
           final delaySeconds = int.tryParse(args['delay_seconds'] ?? '') ?? 30;
           await Workmanager().cancelByUniqueName(kTestNotifyUniqueName);
           await Workmanager().registerOneOffTask(
@@ -702,7 +1079,11 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
           // Backward-compatible native method. New Python code calls create_pdf
           // then share_file, but this path deliberately uses the same shareXFiles
           // mechanism as backup sharing too.
-          final file = await createPdfFile(args['html'] ?? '', args['filename'] ?? 'nano-report.pdf');
+          final file = await createPdfFile(
+            args['html'] ?? '',
+            args['filename'] ?? 'nano-report.pdf',
+            _printPageFormat(args),
+          );
           final result = await Share.shareXFiles(
             [XFile(file.path, mimeType: 'application/pdf')],
             subject: args['filename'],
@@ -905,7 +1286,7 @@ class _BarcodeScanPageState extends State<_BarcodeScanPage>
   bool _showZoomIndicator = false;
   Timer? _zoomIndicatorTimer;
 
-  static const Color _accent = Color(0xFF0F766E); // matches Colors.PRIMARY in theme.py
+  static const Color _accent = Color(0xFF0B5FCC); // matches Colors.PRIMARY in theme.py
   static const double _frameWidth = 270;
   static const double _frameHeight = 200;
 
@@ -941,7 +1322,7 @@ class _BarcodeScanPageState extends State<_BarcodeScanPage>
         _starting = false;
         _startError =
             'تعذر تشغيل الكاميرا. قد يكون إذن الكاميرا مرفوضًا لهذا التطبيق.\n'
-            'افتح إعدادات النظام > التطبيقات > Nano > الأذونات، فعّل إذن '
+            'افتح إعدادات النظام > التطبيقات > Cashir > الأذونات، فعّل إذن '
             'الكاميرا، ثم عد وأعد المحاولة.\n\n'
             'تفاصيل: $error';
       });
