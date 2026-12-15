@@ -852,7 +852,10 @@ class POSCenter:
                         on_dismiss=lambda _, k=row_key: remove_by_swipe(k),
                     )
                 )
-            cart_column.controls = rows or [ft.Text("السلة فارغة · اضغط على مادة للإضافة", size=12, color=Colors.TEXT_SECONDARY)]
+            cart_column.controls = rows if rows else [empty_state(
+                "السلة فارغة", icon=ft.Icons.SHOPPING_CART_OUTLINED,
+                hint="امسح باركود أو اضغط على مادة للإضافة",
+            )]
             total_text.value = self.money(total)
             count_text.value = f"{len(self.cart_order)} بند" if self.cart_order else "0 بند"
             bottom_count_text.value = count_text.value
@@ -2489,6 +2492,9 @@ class POSCenter:
                 count_text, undo_btn, hold_btn, discount_cart_btn, price_check_btn, recall_btn, print_last_btn,
             ], scroll=ft.ScrollMode.AUTO, spacing=4)
             cart_header.padding = ft.padding.symmetric(horizontal=6)
+            cart_header.bgcolor = Colors.PRIMARY_BG
+            cart_header.gradient = brand_gradient(soft=True)
+            cart_header.border_radius = Radius.SM
             total_text.size, total_text.weight = 17, ft.FontWeight.BOLD
             total_text.color = Colors.PRIMARY_DARK
             for button, label in ((order_btn, "طلب"), (update_btn, "تحديث"), (settle_btn, "دفع"), (checkout_btn, "بيع")):
@@ -2503,6 +2509,11 @@ class POSCenter:
                 order_btn, update_btn, settle_btn, checkout_btn,
             ], spacing=5)
             cart_pane.padding = 5
+            cart_pane.bgcolor = Colors.WHITE
+            cart_pane.gradient = surface_gradient()
+            cart_pane.border = ft.border.all(1, Colors.BORDER)
+            cart_pane.border_radius = Radius.LG
+            cart_pane.shadow = Shadow.SM
             cart_pane.content.spacing = 3
             cart_column.expand = False
             cart_pane.content.controls = [

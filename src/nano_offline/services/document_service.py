@@ -704,11 +704,6 @@ table th, table td {{ text-align:center; }}
     <div class="metric"><small>صادر الصندوق اليوم</small><strong class="money">{self._money(outflow)}</strong></div>
     <div class="metric"><small>صافي الحركة</small><strong class="money">{self._money(inflow - outflow)}</strong></div>
   </div>
-  <div class="metrics">
-    <div class="metric"><small>رصيد الدفتر قبل الإغلاق</small><strong class="money">{self._money(book)}</strong></div>
-    <div class="metric"><small>المبلغ المعدود</small><strong class="money">{self._money(counted)}</strong></div>
-    <div class="metric"><small>الفرق</small><strong class="money">{self._money(variance)}</strong></div>
-  </div>
   <table>
     <tr><th>البند</th><th>القيمة</th></tr>
     <tr><td>تسوية دفترية</td><td>{adj}</td></tr>

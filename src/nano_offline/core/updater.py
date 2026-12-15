@@ -166,11 +166,11 @@ def android_release(current: str, *, opener=None) -> UpdateInfo | None:
         raise UpdaterError("إصدار أندرويد غير صالح")
     if not is_newer(tag, current):
         return None
-    url = f"https://github.com/{repo}/releases/download/{tag}/cashir.apk"
+    url = f"https://github.com/{repo}/releases/download/{tag}/Cashir.apk"
     for asset in release.get("assets", []):
         if asset.get("browser_download_url") == url and asset.get("state") == "uploaded":
             return UpdateInfo(tag[1:], url, str(asset.get("digest") or "").removeprefix("sha256:"),
-                              size=asset.get("size", 0), filename="cashir.apk", notes=release.get("body") or "")
+                               size=asset.get("size", 0), filename="Cashir.apk", notes=release.get("body") or "")
     raise UpdaterError("لم يُنشر ملف APK لهذا الإصدار بعد")
 
 

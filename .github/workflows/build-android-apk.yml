@@ -133,7 +133,8 @@ jobs:
           shopt -s globstar nullglob
           apks=(build/apk/**/*.apk)
           [[ ${#apks[@]} -eq 1 ]] || { echo 'Expected one release APK'; exit 1; }
-          cp "${apks[0]}" "cashir كاشير.apk"
+          cp "${apks[0]}" "Cashir-unsigned.apk"
+          cp "Cashir-unsigned.apk" "Cashir.apk"
 
       - name: Sign and verify Android release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
@@ -147,9 +148,9 @@ jobs:
           trap 'rm -f "$key"' EXIT
           base64 -d <<< "$STORE" > "$key"
           signer="$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner"
-          "$signer" sign --ks "$key" --ks-type PKCS12 --ks-key-alias cashir --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out cashir.apk 'cashir كاشير.apk'
-          "$signer" verify --print-certs cashir.apk | grep -F 'certificate SHA-256 digest: b634003b3fce979cf721667754f63fdf45ab28622ed0bbbcae92184d224fcdc6'
-          cp cashir.apk 'cashir كاشير.apk'
+          "$signer" sign --ks "$key" --ks-type PKCS12 --ks-key-alias cashir --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out Cashir-signed.apk 'Cashir-unsigned.apk'
+          "$signer" verify --print-certs Cashir-signed.apk | grep -F 'certificate SHA-256 digest: b634003b3fce979cf721667754f63fdf45ab28622ed0bbbcae92184d224fcdc6'
+          mv Cashir-signed.apk Cashir.apk
 
       - name: Upload build log
         if: always()
@@ -161,8 +162,8 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: cashir كاشير
-          path: "cashir كاشير.apk"
+          name: Cashir
+          path: "Cashir.apk"
           if-no-files-found: error
           retention-days: 14
 
@@ -175,7 +176,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: cashir كاشير
+          name: Cashir
       - name: Publish immutable versioned APK
         env:
           GH_TOKEN: ${{ github.token }}
@@ -183,5 +184,4 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          cp 'cashir كاشير.apk' cashir.apk
-          gh release create "v$VERSION" 'cashir.apk#cashir كاشير.apk' --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "cashir كاشير $VERSION" --generate-notes
+          gh release create "v$VERSION" 'Cashir.apk#Cashir.apk' --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Cashir $VERSION" --generate-notes

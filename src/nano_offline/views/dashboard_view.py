@@ -971,8 +971,8 @@ class DashboardCenter:
         }
         sheet = new_form_sheet()
         counted_field = SelectAllTextField(
-            label=currency_mod.amount_field_label("المبلغ المعدود في الصندوق", self.ctx.settings),
-            value=currency_mod.to_input_text(state["book"], self.ctx.settings),
+            label=currency_mod.amount_field_label("المبلغ الفعلي في الصندوق", self.ctx.settings),
+            value="",
             keyboard_type=ft.KeyboardType.NUMBER,
             prefix_icon=ft.Icons.PAYMENTS_OUTLINED,
         )
@@ -988,11 +988,7 @@ class DashboardCenter:
             except Exception:
                 counted_usd = 0.0
             var = counted_usd - state["book"]
-            preview.value = (
-                f"دفتر الصندوق: {self.money(state['book'])} · معدود: {self.money(counted_usd)} · "
-                f"الفرق: {self.money(var)}"
-            )
-            preview.color = Colors.SUCCESS if abs(var) < 1e-6 else Colors.WARNING_DARK
+            preview.value = ""
             try:
                 preview.update()
             except Exception:
@@ -1006,7 +1002,7 @@ class DashboardCenter:
             state["book"] = self.ctx.cash_day_close.book_cash(cashbox_id=box)
             state["movement"] = self.ctx.cash_day_close.today_cash_movement(cashbox_id=box)
             state["last"] = self.ctx.cash_day_close.last_close(cashbox_id=box)
-            counted_field.value = currency_mod.to_input_text(state["book"], self.ctx.settings)
+            counted_field.value = ""
             refresh_preview()
             try:
                 counted_field.update()
@@ -1078,12 +1074,9 @@ class DashboardCenter:
                 self._notify(str(exc), kind="error")
                 return
             close()
-            var = float(result.get("variance") or 0)
             msg = "تم إغلاق يوم الصندوق"
-            if abs(var) > 1e-6:
-                msg += f" — فرق {self.money(var)}"
-                if result.get("adjustment_posted"):
-                    msg += " (مع تسوية)"
+            if result.get("adjustment_posted"):
+                msg += " (تم ترحيل التسوية)"
             self._notify(msg, kind="success", sound_kind="save")
             if print_after.value:
                 async def print_after_close():
@@ -1098,7 +1091,7 @@ class DashboardCenter:
 
         last_line = ""
         if state["last"]:
-            last_line = f"آخر إغلاق: {state['last'].get('date') or '—'} · معدود {self.money(state['last'].get('counted_cash'))}"
+            last_line = f"آخر إغلاق: {state['last'].get('date') or '—'}"
 
         render_form_sheet(
             self.page,
@@ -1109,10 +1102,8 @@ class DashboardCenter:
                     f"حركة اليوم — وارد: {self.money(state['movement']['inflow'])} · صادر: {self.money(state['movement']['outflow'])}",
                     size=12, color=Colors.TEXT_SECONDARY,
                 ),
-                ft.Text(f"رصيد الدفتر الآن: {self.money(state['book'])}", size=13, weight=ft.FontWeight.BOLD),
                 cashbox_dd,
                 counted_field,
-                preview,
                 adjust_switch,
                 note_field,
                 print_after,
@@ -1158,12 +1149,7 @@ class DashboardCenter:
                         [
                             ft.Text("إغلاق صندوق اليوم", size=14, weight=ft.FontWeight.BOLD),
                             ft.Text(status, size=11, color=Colors.TEXT_SECONDARY),
-                            ft.Text(f"رصيد الدفتر: {self.money(book_cash)}", size=11, color=Colors.TEXT_MUTED),
-                            ft.Text(
-                                f"آخر عدّ: {self.money(last_close.get('counted_cash') or 0)}",
-                                size=11,
-                                color=Colors.TEXT_MUTED,
-                            ) if closed_today else ft.Container(height=0),
+                            ft.Container(height=0),
                         ],
                         spacing=3,
                         expand=True,

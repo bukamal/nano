@@ -473,8 +473,8 @@ class FinanceCenter:
 
         def close_cash_day(_=None):
             counted_field = SelectAllTextField(
-                label=currency.amount_field_label("النقد المعدود", self.ctx.settings),
-                value=currency.to_input_text(commitments["book_cash"], self.ctx.settings),
+                label=currency.amount_field_label("المبلغ الفعلي في الصندوق", self.ctx.settings),
+                value="",
                 keyboard_type=ft.KeyboardType.NUMBER,
                 prefix_icon=ft.Icons.PAYMENTS_OUTLINED,
             )
@@ -488,8 +488,7 @@ class FinanceCenter:
                 try:
                     counted = currency.parse_display_input(counted_field.value, self.ctx.settings)
                     variance = counted - float(commitments["book_cash"])
-                    preview.value = f"دفتر الصندوق: {self.money(commitments['book_cash'])} — الفرق: {self.money(variance)}"
-                    preview.color = Colors.SUCCESS if abs(variance) < 1e-6 else Colors.WARNING_DARK
+                    preview.value = ""
                 except Exception:
                     preview.value = "أدخل مبلغًا صحيحًا"
                     preview.color = Colors.DANGER_DARK
@@ -514,8 +513,8 @@ class FinanceCenter:
                     return
                 self.page.close(dialog)
                 self.notify(
-                    f"تم تسجيل الإغلاق — الفرق {self.money(result['variance'])}"
-                    + (" (رُحّلت تسوية)" if result.get("adjustment_posted") else ""),
+                    "تم تسجيل الإغلاق"
+                    + (" — رُحّلت تسوية" if result.get("adjustment_posted") else ""),
                     kind="success",
                     sound_kind="save",
                 )
