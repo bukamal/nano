@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -40,6 +42,43 @@ def test_version_compare():
     assert updater.is_newer("0.17.66", "0.17.65")
     assert not updater.is_newer("0.17.65", "0.17.65")
     assert updater.is_newer("1.0.0", "0.99.99")
+
+
+@pytest.mark.parametrize("filename", ["Cashir.apk", "cashir.apk"])
+def test_android_release_accepts_current_and_legacy_filenames(filename):
+    url = f"https://github.com/bukamal/nano/releases/download/v0.17.142/{filename}"
+    release = {
+        "tag_name": "v0.17.142", "draft": False, "prerelease": False,
+        "assets": [{"browser_download_url": url, "state": "uploaded", "size": 123,
+                    "digest": "sha256:" + "a" * 64}],
+    }
+
+    def opener(request, timeout=0):
+        assert request.full_url == "https://api.github.com/repos/bukamal/nano/releases/latest"
+        return _Resp(json.dumps(release).encode())
+
+    info = updater.android_release("0.17.140", opener=opener)
+    assert info.version == "0.17.142"
+    assert info.download_url == url
+    assert info.filename == "Cashir.apk"
+    assert info.sha256 == "a" * 64
+    assert info.size == 123
+    assert updater.android_release("0.17.142", opener=opener) is None
+
+
+@pytest.mark.parametrize("url,state", [
+    ("https://example.org/Cashir.apk", "uploaded"),
+    ("https://github.com/bukamal/nano/releases/download/v0.17.141/Cashir.apk", "uploaded"),
+    ("https://github.com/bukamal/nano/releases/download/v0.17.142/Cashir.apk", "new"),
+])
+def test_android_release_rejects_unrelated_or_unpublished_apks(url, state):
+    release = {"tag_name": "v0.17.142", "assets": [{"browser_download_url": url, "state": state}]}
+
+    def opener(request, timeout=0):
+        return _Resp(json.dumps(release).encode())
+
+    with pytest.raises(updater.UpdaterError, match="لم يُنشر ملف APK"):
+        updater.android_release("0.17.140", opener=opener)
 
 
 def test_parse_manifest_requires_sha256():

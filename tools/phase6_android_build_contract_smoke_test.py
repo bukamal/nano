@@ -29,6 +29,8 @@ else:
     # fail the job loudly rather than reporting a hollow success (that hollow
     # success already shipped a build with no downloadable APK once).
     assert 'path: "Cashir.apk"' in workflow
+    assert "cp Cashir.apk cashir.apk" in workflow
+    assert "'cashir.apk#Cashir.apk (compatibility)'" in workflow
     assert "if-no-files-found: error" in workflow
     assert "*.apk" in workflow
     # The workflow must DERIVE the version/build from version.py (via

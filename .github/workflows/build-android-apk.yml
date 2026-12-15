@@ -184,4 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh release create "v$VERSION" 'Cashir.apk#Cashir.apk' --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Cashir $VERSION" --generate-notes
+          # Older installed clients use a case-sensitive lowercase URL.
+          # Publish identical signed bytes under both names for compatibility.
+          cp Cashir.apk cashir.apk
+          gh release create "v$VERSION" 'Cashir.apk#Cashir.apk' 'cashir.apk#Cashir.apk (compatibility)' --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Cashir $VERSION" --generate-notes

@@ -166,11 +166,15 @@ def android_release(current: str, *, opener=None) -> UpdateInfo | None:
         raise UpdaterError("إصدار أندرويد غير صالح")
     if not is_newer(tag, current):
         return None
-    url = f"https://github.com/{repo}/releases/download/{tag}/Cashir.apk"
-    for asset in release.get("assets", []):
-        if asset.get("browser_download_url") == url and asset.get("state") == "uploaded":
-            return UpdateInfo(tag[1:], url, str(asset.get("digest") or "").removeprefix("sha256:"),
-                               size=asset.get("size", 0), filename="Cashir.apk", notes=release.get("body") or "")
+    # Keep both spellings compatible: 0.17.140 expects the lowercase URL,
+    # while 0.17.141 expects the branded filename. Restrict either spelling
+    # to this exact repository and release, as before.
+    for filename in ("Cashir.apk", "cashir.apk"):
+        url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
+        for asset in release.get("assets", []):
+            if asset.get("browser_download_url") == url and asset.get("state") == "uploaded":
+                return UpdateInfo(tag[1:], url, str(asset.get("digest") or "").removeprefix("sha256:"),
+                                  size=asset.get("size", 0), filename="Cashir.apk", notes=release.get("body") or "")
     raise UpdaterError("لم يُنشر ملف APK لهذا الإصدار بعد")
 
 
