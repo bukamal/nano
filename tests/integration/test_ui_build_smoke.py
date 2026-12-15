@@ -148,6 +148,68 @@ def _assert_built(center, content):
     assert content.content is not None, "screen built no content"
 
 
+def test_android_update_download_verification_permission_and_install(monkeypatch, tmp_path):
+    import asyncio
+    import hashlib
+    from types import SimpleNamespace
+    from nano_offline.core import paths, updater
+    from nano_offline.views.admin_view import AdminCenter
+
+    page = FakePage()
+    page.width, page.platform = 360, "android"
+    tasks = []
+    page.run_task = lambda handler, *args: tasks.append((handler, args))
+    info = updater.UpdateInfo("99.0.0", "https://github.com/bukamal/nano/releases/download/v99.0.0/Cashir.apk",
+                              hashlib.sha256(b"apk bytes").hexdigest(), size=9, filename="Cashir.apk")
+    monkeypatch.setattr(updater, "android_release", lambda _current: info)
+    monkeypatch.setattr(paths, "app_data_dir", lambda: tmp_path)
+    downloads, installations = [], []
+
+    def download(_info, dest, *, on_progress, cancel):
+        assert not cancel()
+        downloads.append(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "Cashir.apk"
+        path.write_bytes(b"apk bytes")
+        on_progress(9, 9)
+        return path
+
+    async def install(path):
+        assert Path(path).read_bytes() == b"apk bytes"
+        installations.append(path)
+        return "permission_required" if len(installations) == 1 else "ok"
+
+    monkeypatch.setattr(updater, "download_update", download)
+    ctx = SimpleNamespace(auth=SimpleNamespace())
+    center = AdminCenter(page, ctx, ft.Container(), on_logout=lambda: None,
+                         native_files=SimpleNamespace(install_apk=install))
+    center._notify = lambda *args, **kwargs: None
+    controls = center._updates_panel()
+    check, install_button, cancel_button = controls[4].controls
+
+    def click(button):
+        button.on_click(None)
+        handler, args = tasks.pop()
+        asyncio.run(handler(*args))
+
+    click(check)
+    assert install_button.visible
+    click(install_button)
+    assert len(downloads) == 1 and len(installations) == 1
+    assert "فعّل السماح" in controls[2].value
+    assert controls[5].visible
+    assert not check.disabled and not install_button.disabled and not cancel_button.visible
+    click(install_button)
+    assert len(downloads) == 1 and len(installations) == 2
+    assert "وافق على تحديث" in controls[2].value
+    # Even retained downloads are checked again before reopening the installer.
+    Path(installations[-1]).write_bytes(b"tampered!")
+    click(install_button)
+    assert len(installations) == 2
+    assert not Path(installations[-1]).exists()
+    assert "فشل التحقق" in controls[2].value
+
+
 def test_dashboard_and_items_screens_build():
     from nano_offline.views.items_view import ItemsCenter
 

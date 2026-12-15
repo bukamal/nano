@@ -54,6 +54,7 @@ android {
 // minimum the plugin module still needs: coroutines for the channel handler
 // and androidx.annotation (transitively used by Flutter plugin APIs).
 dependencies {
+    implementation "androidx.core:core:1.12.0"
     implementation "androidx.annotation:annotation:1.7.1"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
 }

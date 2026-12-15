@@ -122,6 +122,23 @@ class NativeFiles(Control):
             raise RuntimeError(str(raw)[6:])
         return raw == "ok"
 
+    async def install_apk(self, path: str) -> str:
+        """Open Android's installer, or its per-app install permission screen.
+
+        ``permission_required`` means the caller should retain the verified
+        download and offer installation again after the user returns.
+        """
+        raw = await self.invoke_method_async(
+            "install_apk", {"path": str(path)},
+            wait_for_result=True, wait_timeout=_INTERACTIVE_TIMEOUT,
+        )
+        result = str(raw or "")
+        if result.startswith("error:"):
+            raise RuntimeError(result[6:])
+        if result not in ("ok", "permission_required"):
+            raise RuntimeError("تعذر فتح مثبت أندرويد")
+        return result
+
     async def print_html(
         self,
         html: str,

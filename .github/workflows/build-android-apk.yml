@@ -187,4 +187,16 @@ jobs:
           # Older installed clients use a case-sensitive lowercase URL.
           # Publish identical signed bytes under both names for compatibility.
           cp Cashir.apk cashir.apk
-          gh release create "v$VERSION" 'Cashir.apk#Cashir.apk' 'cashir.apk#Cashir.apk (compatibility)' --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Cashir $VERSION" --generate-notes
+          if ! gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "v$VERSION" --draft --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Cashir $VERSION" --generate-notes
+          fi
+          for asset in 'Cashir.apk#Cashir.apk' 'cashir.apk#Cashir.apk (compatibility)'; do
+            for attempt in 1 2 3; do
+              if gh release upload "v$VERSION" "$asset" --clobber --repo "$GITHUB_REPOSITORY"; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep 10
+            done
+          done
+          gh release edit "v$VERSION" --draft=false --latest --repo "$GITHUB_REPOSITORY"

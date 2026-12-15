@@ -3,6 +3,7 @@
 
     <!-- Voice commands: on-device SpeechRecognizer -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!--
       PHASE10: home screen widget (Glance). This is a *plugin library*
@@ -15,6 +16,15 @@
       why editing that generated file directly is the approach to avoid.
     -->
     <application>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.cashir.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/cashir_update_paths" />
+        </provider>
         <!--
           android:exported must be TRUE here, not false. This receiver is
           invoked by the launcher/System Server process (a different app

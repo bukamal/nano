@@ -75,6 +75,7 @@ class NanoHomeWidgetPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Act
             "clear" -> handleClear(result)
             "refresh_now" -> handleRefreshNow(result)
             "diagnose" -> handleDiagnose(result)
+            "install_apk" -> NanoUpdateInstaller.install(context, call.argument<String>("path").orEmpty(), result)
             else -> result.notImplemented()
         }
     }

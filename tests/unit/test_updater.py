@@ -152,6 +152,17 @@ def test_download_update_streams_with_progress(tmp_path: Path):
     assert seen and seen[-1][0] == len(payload)
 
 
+def test_android_verification_requires_digest_but_not_windows_manifest_signature(tmp_path, monkeypatch):
+    path = tmp_path / "Cashir.apk"
+    path.write_bytes(b"apk bytes")
+    monkeypatch.setattr(updater, "UPDATE_PUBLIC_KEY", "windows-only-key")
+    info = updater.UpdateInfo("0.17.999", "https://example.org", updater.sha256_file(path), size=9)
+    assert updater.verify_android_update(path, info)
+    assert not updater.verify_android_update(path, updater.UpdateInfo("0.17.999", "u", ""))
+    path.write_bytes(b"tampered!")
+    assert not updater.verify_android_update(path, info)
+
+
 def test_check_for_update_reads_manifest():
     installer = b"X" * 20
     sha = hashlib.sha256(installer).hexdigest()

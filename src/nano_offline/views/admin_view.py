@@ -409,7 +409,7 @@ class AdminCenter:
 
         from nano_offline.core.platform_capabilities import IS_ANDROID
         android = IS_ANDROID or 'android' in str(getattr(self.page, 'platform', '')).lower()
-        state: dict = {"info": None, "cancel": False}
+        state: dict = {"info": None, "cancel": False, "busy": False, "path": None}
 
         def _human(value: float) -> str:
             value = float(value or 0)
@@ -436,6 +436,11 @@ class AdminCenter:
         cancel_btn = ft.TextButton("إلغاء", visible=False)
 
         async def _check(_=None):
+            if state["busy"]:
+                return
+            state["busy"] = True
+            check_btn.disabled = True
+            state["path"] = None
             state["info"] = None
             install_btn.visible = False
             notes.value = ""
@@ -460,6 +465,10 @@ class AdminCenter:
                 self.page.update()
                 self._notify(str(exc), kind="error")
                 return
+            finally:
+                state["busy"] = False
+                check_btn.disabled = False
+                self.page.update()
             if info is None:
                 status.value = f"أنت على أحدث إصدار ({APP_VERSION})"
                 detail.value = "لا توجد تحديثات منشورة أحدث من إصدارك الحالي."
@@ -480,8 +489,9 @@ class AdminCenter:
 
         async def _install(_=None):
             info = state["info"]
-            if info is None:
+            if info is None or state["busy"]:
                 return
+            state["busy"] = True
             state["cancel"] = False
             check_btn.disabled = True
             install_btn.disabled = True
@@ -515,15 +525,25 @@ class AdminCenter:
 
             dest = paths.app_data_dir() / "updates" / f"v{info.version}"
             try:
-                path = await asyncio.to_thread(
-                    updater.download_update, info, dest,
-                    on_progress=_on_progress,
-                    cancel=lambda: state["cancel"],
-                )
+                if android and (self.native_files is None or not hasattr(self.native_files, "install_apk")):
+                    raise updater.UpdaterError("جسر تثبيت أندرويد غير متاح")
+                path = state["path"] if android else None
+                if path is None or not path.is_file():
+                    path = await asyncio.to_thread(
+                        updater.download_update, info, dest,
+                        on_progress=_on_progress,
+                        cancel=lambda: state["cancel"],
+                    )
+                if state["cancel"]:
+                    raise updater.UpdaterError("أُلغي التنزيل")
+                cancel_btn.visible = False
                 progress_text.value = "جارٍ التحقق من البصمة والتوقيع..."
                 self.page.update()
-                ok = await asyncio.to_thread(updater.verify_update, path, info)
+                verifier = updater.verify_android_update if android else updater.verify_update
+                ok = await asyncio.to_thread(verifier, path, info)
                 if not ok:
+                    state["path"] = None
+                    path.unlink(missing_ok=True)
                     progress.visible = False
                     progress_card.visible = False
                     progress_text.value = ""
@@ -531,6 +551,20 @@ class AdminCenter:
                     _chip("فشل التحقق", "error")
                     self._notify("فشل التحقق من التحديث", kind="error")
                     self.page.update()
+                    return
+                if android:
+                    state["path"] = path
+                    progress.value = 1
+                    progress_text.value = "اكتمل التنزيل والتحقق من الملف"
+                    result = await self.native_files.install_apk(str(path))
+                    if result == "permission_required":
+                        status.value = "يلزم السماح بتثبيت تحديثات Cashir"
+                        detail.value = "فعّل السماح من هذه الصفحة، ثم عُد واضغط «تنزيل وتثبيت» مجددًا. الملف محفوظ ولن يُنزّل مرة أخرى."
+                        _chip("إذن التثبيت", "warning")
+                    else:
+                        status.value = "التحديث جاهز للتثبيت"
+                        detail.value = "وافق على تحديث Cashir في شاشة أندرويد. يمكنك الضغط مجددًا لفتح المثبّت دون إعادة التنزيل."
+                        _chip("جاهز للتثبيت", "success")
                     return
                 progress_text.value = "التحديث موثّق. جارٍ تشغيل المثبّت الصامت..."
                 self.page.update()
@@ -557,9 +591,11 @@ class AdminCenter:
                 self._notify(str(exc), kind="error")
                 self.page.update()
             finally:
+                state["busy"] = False
                 check_btn.disabled = False
                 install_btn.disabled = False
                 cancel_btn.visible = False
+                self.page.update()
 
         def _cancel(_=None):
             state["cancel"] = True
@@ -568,17 +604,6 @@ class AdminCenter:
 
         check_btn.on_click = lambda e: self.page.run_task(_check)
         install_btn.on_click = lambda e: self.page.run_task(_install)
-        if android:
-            install_btn = primary_button("تنزيل APK", icon=ft.Icons.DOWNLOAD, width=None, size="md", visible=False)
-
-            def download_apk(_):
-                info = state["info"]
-                if info:
-                    self.page.launch_url(info.download_url)
-                    detail.value = "افتح الملف من التنزيلات ووافق على التحديث في أندرويد."
-                    self.page.update()
-
-            install_btn.on_click = download_apk
         cancel_btn.on_click = _cancel
 
         status_chip = ft.Container(
@@ -665,10 +690,11 @@ class AdminCenter:
         if android:
             status.expand = True
             return [
-                ft.Text(f"cashir كاشير · Android Release {APP_VERSION} · بناء {BUILD_NUMBER}", weight=ft.FontWeight.BOLD),
+                ft.Text(f"Cashir · Android Release {APP_VERSION} · بناء {BUILD_NUMBER}", weight=ft.FontWeight.BOLD),
                 ft.Row([status_chip, status]), detail, notes_card,
-                ft.Row([check_btn, install_btn], wrap=True),
-                ft.Text("يتحقق أندرويد من توقيع التحديث عند التثبيت. خذ نسخة احتياطية قبل التحديث.", size=12),
+                ft.Row([check_btn, install_btn, cancel_btn], wrap=True),
+                progress_card,
+                ft.Text("يُنزَّل التحديث داخل Cashir وتُفحص بصمته وتوقيعه، ثم تؤكد التثبيت في شاشة أندرويد.", size=12),
             ]
 
         integrity_text = ft.Text("", size=11, color=Colors.TEXT_SECONDARY)

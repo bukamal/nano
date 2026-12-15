@@ -289,6 +289,17 @@ def verify_update(path: Path, info: UpdateInfo, *, public_key_b64: str | None = 
     return True
 
 
+def verify_android_update(path: Path, info: UpdateInfo) -> bool:
+    """Check GitHub's APK digest; Android separately enforces APK signing.
+
+    The Windows Ed25519 manifest key does not sign Android release assets.
+    A missing GitHub digest must not silently bypass verification.
+    """
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", info.sha256 or ""):
+        return False
+    return verify_update(path, info, public_key_b64="")
+
+
 def download_update(
     info: UpdateInfo,
     dest_dir: Path | str,
@@ -378,6 +389,7 @@ __all__ = [
     "sha256_file",
     "verify_signature",
     "verify_update",
+    "verify_android_update",
     "download_update",
     "install_update",
 ]

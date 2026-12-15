@@ -811,6 +811,12 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
               : saved.split(Platform.pathSeparator).last;
           return jsonEncode({'path': saved, 'name': savedName});
 
+        case 'install_apk':
+          if (!Platform.isAndroid) return 'error:تثبيت APK متاح على أندرويد فقط';
+          return await _homeWidgetChannel.invokeMethod<String>(
+            'install_apk', {'path': args['path'] ?? ''},
+          ) ?? 'error:تعذر فتح مثبت أندرويد';
+
         case 'share_file':
           final path = args['path'] ?? '';
           if (path.isEmpty || !await File(path).exists()) return 'error:الملف غير موجود';
