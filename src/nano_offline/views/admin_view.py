@@ -407,6 +407,8 @@ class AdminCenter:
         from nano_offline.core import paths, updater
         from nano_offline.version import APP_VERSION, BUILD_NUMBER
 
+        from nano_offline.core.platform_capabilities import IS_ANDROID
+        android = IS_ANDROID or 'android' in str(getattr(self.page, 'platform', '')).lower()
         state: dict = {"info": None, "cancel": False}
 
         def _human(value: float) -> str:
@@ -446,8 +448,11 @@ class AdminCenter:
             progress_card.visible = False
             self.page.update()
             try:
-                repo = (self.ctx.settings.get("updates.repo") or "").strip() or None
-                info = await asyncio.to_thread(updater.check_for_update, APP_VERSION, repo=repo)
+                if android:
+                    info = await asyncio.to_thread(updater.android_release, APP_VERSION)
+                else:
+                    repo = (self.ctx.settings.get("updates.repo") or "").strip() or None
+                    info = await asyncio.to_thread(updater.check_for_update, APP_VERSION, repo=repo)
             except Exception as exc:  # noqa: BLE001
                 status.value = "تعذّر الفحص"
                 detail.value = str(exc)
@@ -563,6 +568,17 @@ class AdminCenter:
 
         check_btn.on_click = lambda e: self.page.run_task(_check)
         install_btn.on_click = lambda e: self.page.run_task(_install)
+        if android:
+            install_btn = primary_button("تنزيل APK", icon=ft.Icons.DOWNLOAD, width=None, size="md", visible=False)
+
+            def download_apk(_):
+                info = state["info"]
+                if info:
+                    self.page.launch_url(info.download_url)
+                    detail.value = "افتح الملف من التنزيلات ووافق على التحديث في أندرويد."
+                    self.page.update()
+
+            install_btn.on_click = download_apk
         cancel_btn.on_click = _cancel
 
         status_chip = ft.Container(
@@ -645,6 +661,15 @@ class AdminCenter:
             gradient=brand_gradient(),
             shadow=Shadow.MD,
         )
+
+        if android:
+            status.expand = True
+            return [
+                ft.Text(f"cashir كاشير · Android Release {APP_VERSION} · بناء {BUILD_NUMBER}", weight=ft.FontWeight.BOLD),
+                ft.Row([status_chip, status]), detail, notes_card,
+                ft.Row([check_btn, install_btn], wrap=True),
+                ft.Text("يتحقق أندرويد من توقيع التحديث عند التثبيت. خذ نسخة احتياطية قبل التحديث.", size=12),
+            ]
 
         integrity_text = ft.Text("", size=11, color=Colors.TEXT_SECONDARY)
 

@@ -906,6 +906,12 @@ class _FletNativeFilesControlState extends State<FletNativeFilesControl> {
             'bytes': base64Encode(shotBytes),
           });
 
+        case 'pos_fullscreen':
+          await SystemChrome.setEnabledSystemUIMode(
+            args['enabled'] == '1' ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+          );
+          return 'ok';
+
         case 'scan_barcode':
           if (!mounted) return 'error:الواجهة غير جاهزة';
           // Continuous stocktake mode calls scan_barcode() again the

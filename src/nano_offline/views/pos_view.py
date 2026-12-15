@@ -50,7 +50,7 @@ from nano_offline.components.restaurant_boards import (
     tables_workspace,
 )
 from nano_offline.core.units import is_weighted_unit
-from nano_offline.core.platform_capabilities import supports
+from nano_offline.core.platform_capabilities import compact_layout, supports
 from nano_offline.core import sound as sound_engine
 from nano_offline.core.voice_nlu import normalize_ar
 
@@ -282,6 +282,7 @@ class POSCenter:
 
     def _build(self) -> None:
         self._pos_active = True
+        self._pos_wide = not compact_layout(self.page)
         items = self.ctx.items.pos_catalog()
         self.item_map = {int(i["id"]): i for i in items}
         # Pre-normalize each name once so typing in the catalog search never
@@ -440,7 +441,7 @@ class POSCenter:
         # Categories are a stacked vertical list (not a horizontal chip
         # strip) so the whole taxonomy stays visible at a glance and a long
         # product grid never drags the categories out of reach.
-        cat_list = ft.Column(spacing=4)
+        cat_list = ft.Column(spacing=4) if self._pos_wide else ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO)
         best_list = ft.Column(spacing=4)
         best_state = {"expanded": False}
 
@@ -468,6 +469,10 @@ class POSCenter:
                         lambda _, c=int(cat["id"]): set_category(c),
                     )
                 )
+            if not self._pos_wide:
+                for chip in controls:
+                    chip.content.controls[-1].expand = False
+                    chip.padding = ft.padding.symmetric(horizontal=9, vertical=3)
             cat_list.controls = controls
 
         # "Best sellers" live in the rail as a vertical quick-add list rather
@@ -847,7 +852,7 @@ class POSCenter:
                         on_dismiss=lambda _, k=row_key: remove_by_swipe(k),
                     )
                 )
-            cart_column.controls = rows if rows else [empty_state("السلة فارغة", icon=ft.Icons.SHOPPING_CART_OUTLINED, hint="امسح باركود أو اضغط على مادة للإضافة")]
+            cart_column.controls = rows or [ft.Text("السلة فارغة · اضغط على مادة للإضافة", size=12, color=Colors.TEXT_SECONDARY)]
             total_text.value = self.money(total)
             count_text.value = f"{len(self.cart_order)} بند" if self.cart_order else "0 بند"
             bottom_count_text.value = count_text.value
@@ -2307,16 +2312,21 @@ class POSCenter:
         # flow/full toggle any more (always the full toolset), so the header
         # is just exit + identity -- nothing else competes for the space.
         def _toggle_fs(_=None):
-            new_state = True
+            new_state = fs_btn.icon == ft.Icons.FULLSCREEN
             if self.on_toggle_fullscreen:
                 try:
                     new_state = bool(self.on_toggle_fullscreen())
                 except Exception:
-                    new_state = True
+                    return
+            elif self.native_files and hasattr(self.native_files, 'pos_fullscreen'):
+                self.page.run_task(self.native_files.pos_fullscreen, new_state)
+            if not self._pos_wide:
+                back_btn.visible = not new_state
+                pos_header.padding = 0 if new_state else ft.padding.symmetric(horizontal=6, vertical=4)
             fs_btn.icon = ft.Icons.FULLSCREEN_EXIT if new_state else ft.Icons.FULLSCREEN
             fs_btn.tooltip = "إنهاء ملء الشاشة" if new_state else "ملء الشاشة"
             try:
-                fs_btn.update()
+                pos_header.update()
             except Exception:
                 pass
 
@@ -2422,8 +2432,6 @@ class POSCenter:
         self._cart_wrap = cart_wrap
 
         # ---- desktop layout ----------------------------------------------
-        from nano_offline.core.platform_capabilities import compact_layout
-        self._pos_wide = not compact_layout(self.page)
         if self._pos_wide:
             # Rail sizing: no fixed height and no collapse-on-search (there
             # is no on-screen keyboard to dodge on desktop); the rail just
@@ -2467,18 +2475,45 @@ class POSCenter:
         )
 
         if not self._pos_wide:
-            fs_btn.visible = False
-            catalog_rail.width = None
-            catalog_scroll.controls.insert(0, catalog_header)
-            cart_wrap.padding = 6
-            body = ft.Tabs(
-                selected_index=0, expand=True,
-                tabs=[
-                    ft.Tab(text="المواد", content=ft.Container(catalog_scroll, padding=6)),
-                    ft.Tab(text="التصنيفات", content=catalog_rail),
-                    ft.Tab(text="السلة", content=ft.ListView([cart_wrap], expand=True)),
-                ],
-            )
+            fs_btn.icon, fs_btn.tooltip = ft.Icons.FULLSCREEN, "ملء الشاشة"
+            pos_header.padding = ft.padding.symmetric(horizontal=6, vertical=4)
+            pos_header.content.controls = [back_btn, search_field, fs_btn]
+            barcode_panel.padding = 4
+            catalog_scroll.controls = [barcode_panel, recent_toggle, recent_row, best_toggle, best_list, grid, empty_box]
+            catalog_scroll.spacing = grid.spacing = grid.run_spacing = 6
+            catalog_scroll.expand = 3
+            cart_column.height, cart_column.expand = None, True
+            cart_column.spacing = 3
+            cart_header.content = ft.Row([
+                ft.Icon(ft.Icons.SHOPPING_CART_OUTLINED, size=18, color=Colors.PRIMARY),
+                count_text, undo_btn, hold_btn, discount_cart_btn, price_check_btn, recall_btn, print_last_btn,
+            ], scroll=ft.ScrollMode.AUTO, spacing=4)
+            cart_header.padding = ft.padding.symmetric(horizontal=6)
+            total_text.size, total_text.weight = 17, ft.FontWeight.BOLD
+            total_text.color = Colors.PRIMARY_DARK
+            for button, label in ((order_btn, "طلب"), (update_btn, "تحديث"), (settle_btn, "دفع"), (checkout_btn, "بيع")):
+                button.content.data["label"].value = label
+                button.height = 44
+                button.style.padding = ft.padding.symmetric(horizontal=4)
+                if self._group_by_section:
+                    button.content.data["icon"].visible = False
+            cart_footer.padding = ft.padding.only(top=4)
+            cart_footer.content = ft.Row([
+                ft.Row([total_text], scroll=ft.ScrollMode.AUTO, expand=2),
+                order_btn, update_btn, settle_btn, checkout_btn,
+            ], spacing=5)
+            cart_pane.padding = 5
+            cart_pane.content.spacing = 3
+            cart_column.expand = False
+            cart_pane.content.controls = [
+                ft.Column([cart_header, held_row, cart_column], scroll=ft.ScrollMode.AUTO, expand=True, spacing=3),
+                cart_footer,
+            ]
+            cart_column.scroll = None
+            cart_wrap.padding = 0
+            cart_wrap.expand = 2
+            body = ft.Column([cat_list, catalog_scroll, cart_wrap], spacing=4, expand=True,
+                             horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
 
         # Restaurant mode: a strip above the body lists every table (free or
         # occupied) so the cashier can pick a table or resume its order.
@@ -2672,7 +2707,13 @@ class POSCenter:
         workspace_controls = {"sale": body}
         workspace_renders: dict = {}
         tab_toggle = None
-        if _restaurant_on:
+        if _restaurant_on and not self._pos_wide:
+            tools = tables_strip.content.controls[0]
+            tools.controls = [c for c in tools.controls if not c.expand]
+            tools.scroll = ft.ScrollMode.AUTO
+            tables_strip.padding = 2
+            catalog_scroll.controls.insert(0, tables_strip)
+        if _restaurant_on and self._pos_wide:
             try:
                 orders_ctrl, orders_render = tables_workspace(
                     self.ctx, self.notify, self.money,
@@ -2751,8 +2792,8 @@ class POSCenter:
         main_column = ft.Column(
             [
                 pos_header,
-                *([tables_strip] if _restaurant_on else []),
-                body_holder if _restaurant_on else body,
+                *([tables_strip] if _restaurant_on and self._pos_wide else []),
+                body_holder if _restaurant_on and self._pos_wide else body,
             ],
             spacing=0,
             expand=True,
@@ -3371,6 +3412,23 @@ class POSCenter:
             )
         if badges:
             name_row_controls.append(ft.Row(badges, spacing=4, tight=True))
+
+        if not getattr(self, "_pos_wide", True):
+            return ft.Container(ft.Column([
+                ft.Row(name_row_controls, spacing=3),
+                ft.Row([
+                    ft.Container(ft.Text(f"{self.money(line_unit_price, field='price')} × {self._qty(row['qty'])} = {self.money(line_total)}",
+                                         size=11, color=Colors.PRIMARY_DARK), on_click=edit_price, tooltip="تعديل السعر"),
+                    stepper_icon_button(ft.Icons.REMOVE_CIRCLE_OUTLINE, lambda _: change_qty(-1)),
+                    ft.Container(ft.Text(self._qty(row['qty']), weight=ft.FontWeight.BOLD), padding=5, on_click=edit_qty),
+                    stepper_icon_button(ft.Icons.ADD_CIRCLE_OUTLINE, lambda _: change_qty(1)),
+                    stepper_icon_button(ft.Icons.PERCENT, edit_discount),
+                    stepper_icon_button(ft.Icons.CLOSE, remove, danger=True),
+                    *([qty_shortcut(self._qty(n), n) for n in (0.5, 1, 5, 10)] if is_weighted else []),
+                ], spacing=3, scroll=ft.ScrollMode.AUTO),
+                *([warning_line] if warning_line else []),
+            ], spacing=0), padding=4, border_radius=8,
+                bgcolor=Colors.DANGER_BG if below_cost else Colors.BACKGROUND_ALT)
 
         return ft.Container(
             ft.Column(

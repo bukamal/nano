@@ -244,6 +244,9 @@ class NativeFiles(Control):
             raise RuntimeError("تعذر قراءة صورة الإيصال") from exc
         return dict(value) if value else None
 
+    async def pos_fullscreen(self, enabled: bool) -> None:
+        await self.invoke_method_async("pos_fullscreen", {"enabled": "1" if enabled else "0"}, wait_for_result=True)
+
     async def scan_barcode(self) -> str | None:
         """Open a full-screen camera scanner and return the decoded code.
 

@@ -21,6 +21,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -154,6 +155,23 @@ def fetch_latest_release(*, repo: str | None = None, timeout: float = 20.0, open
         return json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise UpdaterError("استجابة GitHub غير صالحة") from exc
+
+
+def android_release(current: str, *, opener=None) -> UpdateInfo | None:
+    """Only offer stable, signed-channel APKs from the Android repository."""
+    repo = "bukamal/nano"
+    release = fetch_latest_release(repo=repo, opener=opener)
+    tag = release.get("tag_name", "")
+    if release.get("draft") or release.get("prerelease") or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise UpdaterError("إصدار أندرويد غير صالح")
+    if not is_newer(tag, current):
+        return None
+    url = f"https://github.com/{repo}/releases/download/{tag}/cashir.apk"
+    for asset in release.get("assets", []):
+        if asset.get("browser_download_url") == url and asset.get("state") == "uploaded":
+            return UpdateInfo(tag[1:], url, str(asset.get("digest") or "").removeprefix("sha256:"),
+                              size=asset.get("size", 0), filename="cashir.apk", notes=release.get("body") or "")
+    raise UpdaterError("لم يُنشر ملف APK لهذا الإصدار بعد")
 
 
 def parse_manifest(data: dict) -> UpdateInfo:

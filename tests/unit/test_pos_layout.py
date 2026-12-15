@@ -1,6 +1,6 @@
 """Layout decisions for the POS quick-sale screen.
 
-Phones use tabs, wide desktop windows use independent rails.
+Phones keep the receipt below the catalog; wide windows use independent rails.
 """
 
 from __future__ import annotations
@@ -97,10 +97,18 @@ def _body_of(pos: POSCenter):
 def test_phone_has_access_to_catalog_categories_and_cart():
     for width in (320, 400, 900):
         pos = _build_real_pos(width)
-        tabs = _body_of(pos)
-        assert isinstance(tabs, ft.Tabs)
-        assert [tab.text for tab in tabs.tabs] == ["المواد", "التصنيفات", "السلة"]
-        assert pos._cart_wrap in tabs.tabs[2].content.controls
+        body = _body_of(pos)
+        categories, catalog, receipt = body.controls
+        assert isinstance(categories, ft.Row) and categories.scroll == ft.ScrollMode.AUTO
+        assert isinstance(catalog, ft.Column) and catalog.scroll == ft.ScrollMode.AUTO
+        assert receipt is pos._cart_wrap and not body.scroll
+        pos._add_item(next(iter(pos.item_map)))
+        assert not pos._checkout_btn.disabled
+        toggle = pos.content.content.controls[0].controls[0].content.controls[-1]
+        toggle.on_click(None)
+        assert toggle.icon == ft.Icons.FULLSCREEN_EXIT and pos.cart_order
+        toggle.on_click(None)
+        assert toggle.icon == ft.Icons.FULLSCREEN and receipt.visible
 
 
 def test_body_is_side_by_side_cart_rail_on_desktop():

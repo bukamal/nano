@@ -2143,6 +2143,11 @@ def build_shell(page: ft.Page, ctx: AppContext, *, on_logout, native_files: Plat
     # kiosk-style. adapt_navigation() re-derives the chrome, so exiting just
     # re-runs it instead of duplicating that logic here.
     def _set_os_fullscreen(on: bool) -> None:
+        if mobile:
+            if native_files and "android" in str(page.platform).lower():
+                page.run_task(native_files.pos_fullscreen, on)
+            page.update()
+            return
         # Real OS fullscreen (covers the taskbar and the window title bar on
         # Windows) rather than only hiding our own chrome. Every field is
         # guarded so an unsupported platform never breaks entering/leaving POS.
@@ -2164,7 +2169,7 @@ def build_shell(page: ft.Page, ctx: AppContext, *, on_logout, native_files: Plat
 
     def pos_fullscreen_enter():
         _pos_fullscreen["value"] = True
-        _pos_fullscreen["window_fs"] = True
+        _pos_fullscreen["window_fs"] = not mobile
         sidebar.visible = False
         command_bar.visible = False
         quick_nav.visible = status_bar.visible = False
@@ -2175,7 +2180,7 @@ def build_shell(page: ft.Page, ctx: AppContext, *, on_logout, native_files: Plat
             voice_header_slot.visible = False
         except Exception:
             pass
-        _set_os_fullscreen(True)
+        _set_os_fullscreen(not mobile)
 
     def pos_fullscreen_exit():
         # Leaving POS is a navigation: routing out fires the POS route's
