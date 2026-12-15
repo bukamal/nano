@@ -7,7 +7,7 @@ activation = (ROOT / "src/nano_offline/views/activation_view.py").read_text(enco
 license_service = (ROOT / "src/nano_offline/services/license_service.py").read_text(encoding="utf-8")
 
 assert 'name = "nano-offline"' in pyproject
-assert 'product = "cashir كاشير"' in pyproject
+assert 'product = "Cashir"' in pyproject
 assert 'org = "com.nano"' in pyproject
 assert 'src="icon.png"' in main
 assert 'src="icon.png"' in activation
