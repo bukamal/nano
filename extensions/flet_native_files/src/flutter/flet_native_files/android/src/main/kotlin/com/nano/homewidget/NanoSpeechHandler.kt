@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
@@ -45,6 +46,11 @@ class NanoSpeechHandler(
 
     fun isAvailable(): Boolean {
         return SpeechRecognizer.isRecognitionAvailable(appContext)
+    }
+
+    fun isOfflineAvailable(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
     }
 
     private fun ensureTts(onReady: (() -> Unit)? = null) {
@@ -94,6 +100,12 @@ class NanoSpeechHandler(
                     engine.language = loc
                     val utteranceId = "nano-tts-${System.currentTimeMillis()}"
                     var answered = false
+                    val timeoutRunnable = Runnable {
+                        if (!answered) {
+                            answered = true
+                            result.error("tts_timeout", "انتهت مهلة النطق", null)
+                        }
+                    }
                     fun finishOk() {
                         if (answered) return
                         answered = true
@@ -102,22 +114,39 @@ class NanoSpeechHandler(
                     engine.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {}
                         override fun onDone(utteranceId: String?) {
-                            mainHandler.post { finishOk() }
+                            mainHandler.post {
+                                mainHandler.removeCallbacks(timeoutRunnable)
+                                finishOk()
+                            }
                         }
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            mainHandler.post { finishOk() }
+                            mainHandler.post {
+                                if (!answered) {
+                                    mainHandler.removeCallbacks(timeoutRunnable)
+                                    answered = true
+                                    result.error("tts_error", "تعذّر إكمال النطق", null)
+                                }
+                            }
                         }
                         override fun onError(utteranceId: String?, errorCode: Int) {
-                            mainHandler.post { finishOk() }
+                            mainHandler.post {
+                                if (!answered) {
+                                    mainHandler.removeCallbacks(timeoutRunnable)
+                                    answered = true
+                                    result.error("tts_error", "تعذّر إكمال النطق (رمز $errorCode)", null)
+                                }
+                            }
                         }
                     })
-                    // Fallback if OEM never fires utterance callbacks
-                    val approxMs = (cleaned.length * 140L).coerceIn(2500L, 45000L)
-                    mainHandler.postDelayed({ finishOk() }, approxMs)
+                    // Do not report a successful utterance if the engine never
+                    // calls back; let the Python voice session recover quietly.
+                    mainHandler.postDelayed(timeoutRunnable, (cleaned.length * 140L).coerceIn(2500L, 45000L))
                     val ok = engine.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                     if (ok == TextToSpeech.ERROR) {
-                        finishOk()
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        answered = true
+                        result.error("tts_error", "تعذّر بدء النطق", null)
                     }
                 } catch (e: Exception) {
                     result.error("tts_error", e.message ?: "تعذر النطق", null)
@@ -181,7 +210,11 @@ class NanoSpeechHandler(
             pendingResult = result
             try {
                 destroyRecognizer()
-                val rec = SpeechRecognizer.createSpeechRecognizer(appContext)
+                val rec = if (isOfflineAvailable()) {
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+                } else {
+                    SpeechRecognizer.createSpeechRecognizer(appContext)
+                }
                 recognizer = rec
                 rec.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
@@ -219,6 +252,10 @@ class NanoSpeechHandler(
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.ifBlank { "ar-SY" })
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.ifBlank { "ar-SY" })
+                    // Prefer local recognition on recognizers that support it.
+                    // Android may ignore this hint; only the API-31 on-device
+                    // recognizer above guarantees the local recognition path.
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                     putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)

@@ -322,7 +322,7 @@ class VoiceSessionController:
         self.listening = True
         self._refresh_section_chip()
         self._set_listening_visual(True)
-        self._hint.value = "يستمع…"
+        self._hint.value = "يستمع… (قد يحتاج اتصالاً)"
         self._safe_update()
 
         result: dict[str, str] = {}
