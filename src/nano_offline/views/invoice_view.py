@@ -2937,6 +2937,17 @@ class InvoiceCenter:
         suppliers = self.ctx.suppliers.list()
         items = self.ctx.items.list()
         item_map = {int(i["id"]): i for i in items}
+        # Composite items hold no stock: derive their unit cost from the leaf
+        # recipe so the average-cost / cost / profit columns are correct.
+        try:
+            _composite_costs = self.ctx.items.composite_unit_costs()
+        except Exception:
+            _composite_costs = {}
+        effective_item_map = dict(item_map)
+        for _cid, _ccost in _composite_costs.items():
+            _row = item_map.get(int(_cid))
+            if _row is not None:
+                effective_item_map[int(_cid)] = {**_row, "average_cost": _ccost}
         previous_key_handler = getattr(self.page, "on_keyboard_event", None)
 
         def _safe_update(control) -> None:
@@ -3044,7 +3055,7 @@ class InvoiceCenter:
                 # Cost data is masked in safe mode before any formatting.
                 if privacy.hidden(self.ctx):
                     return privacy.MASK_TEXT
-                item_row = item_map.get(int(row["item"])) if row.get("item") else None
+                item_row = effective_item_map.get(int(row["item"])) if row.get("item") else None
                 try:
                     avg_cost = float((item_row or {}).get("average_cost") or 0)
                 except (TypeError, ValueError):
@@ -3060,7 +3071,7 @@ class InvoiceCenter:
                 except (TypeError, ValueError):
                     price_disp = 0.0
                 price_usd = (price_disp / rate) if rate else price_disp
-                item_row = item_map.get(int(row["item"])) if row.get("item") else None
+                item_row = effective_item_map.get(int(row["item"])) if row.get("item") else None
                 if (type_dd.value or "sale") == "sale":
                     cost_usd = float((item_row or {}).get("average_cost") or (item_row or {}).get("purchase_price") or 0)
                 else:
@@ -3111,7 +3122,7 @@ class InvoiceCenter:
                     price_disp = float(row.get("price") or 0)
                 except (TypeError, ValueError):
                     qty = price_disp = 0.0
-                item_row = item_map.get(int(row["item"])) if row.get("item") else None
+                item_row = effective_item_map.get(int(row["item"])) if row.get("item") else None
                 cost_usd = float(
                     (item_row or {}).get("average_cost")
                     or (item_row or {}).get("purchase_price")
@@ -3616,7 +3627,7 @@ class InvoiceCenter:
         def rows_profit_display() -> float:
             """Estimated profit (display currency) of the current sales lines."""
             return invoice_editor_presenter.rows_profit_display(
-                lines_grid.rows, item_map, rate, type_dd.value
+                lines_grid.rows, effective_item_map, rate, type_dd.value
             )
 
         def refresh_summary(_=None) -> None:

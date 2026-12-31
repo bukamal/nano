@@ -202,3 +202,25 @@ def test_composite_component_keeps_its_chosen_unit(tmp_path):
     stored = ctx.items.components(bundle)
     assert stored[0]["component_item_id"] == leaf
     assert stored[0]["unit_id"] == unit_id
+
+
+def test_composite_unit_cost_and_editor_profit(tmp_path):
+    """A composite's editor cost is the exploded leaf moving-average cost, so
+    the cost column is non-zero and profit subtracts it (not the full price)."""
+    from nano_offline.presenters import invoice_editor_presenter as iep
+
+    ctx = _ctx(tmp_path)
+    flour = _stock_item(ctx, "طحين", 100, 2)
+    sugar = _stock_item(ctx, "سكر", 100, 3)
+    comp = _composite(ctx, "كيك", 10, [(flour, 2), (sugar, 1)])  # cost = 2*2 + 1*3 = 7
+
+    costs = ctx.items.composite_unit_costs()
+    assert costs[comp] == pytest.approx(7.0)
+
+    effective = {
+        flour: {"average_cost": 2.0},
+        sugar: {"average_cost": 3.0},
+        comp: {"average_cost": costs[comp]},
+    }
+    profit = iep.rows_profit_display([{"item": comp, "qty": 1, "price": 100}], effective, 1.0, "sale")
+    assert profit == pytest.approx(93.0)

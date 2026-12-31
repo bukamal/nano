@@ -825,6 +825,28 @@ class ItemRepository(Offloadable):
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def composite_unit_costs(self) -> dict[int, float]:
+        """Unit cost (per one base unit) of every composite item, derived from
+        the moving-average cost of its exploded leaf components."""
+        with self.db.connect() as conn:
+            costs = {
+                int(r["id"]): float(r["average_cost"] or 0)
+                for r in conn.execute("SELECT id,average_cost FROM items").fetchall()
+            }
+            comp_ids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM items WHERE COALESCE(is_composite,0)=1"
+                ).fetchall()
+            ]
+            out: dict[int, float] = {}
+            for cid in comp_ids:
+                try:
+                    out[cid] = bom.composite_cost(conn, cid, costs, 1.0)
+                except Exception:
+                    out[cid] = 0.0
+            return out
+
     def _replace_components(self, conn, item_id: int, components: list[dict]) -> None:
         conn.execute("DELETE FROM item_components WHERE item_id=?", (item_id,))
         normalized: list[dict] = []

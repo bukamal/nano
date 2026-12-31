@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sqlite3
 
-__all__ = ["explode", "assert_acyclic", "recipe_rows"]
+__all__ = ["explode", "composite_cost", "assert_acyclic", "recipe_rows"]
 
 
 def recipe_rows(conn: sqlite3.Connection, item_id: int) -> list[sqlite3.Row]:
@@ -36,6 +36,13 @@ def explode(conn: sqlite3.Connection, item_id: int, multiplier: float) -> dict[i
     acc: dict[int, float] = {}
     _explode(conn, int(item_id), float(multiplier), acc, set())
     return acc
+
+
+def composite_cost(conn, item_id: int, cost_by_item: dict, multiplier: float = 1.0) -> float:
+    """Cost of ``multiplier`` base units of composite ``item_id`` = sum over the
+    exploded leaf components of ``base_qty × cost_by_item[leaf_id]``."""
+    exploded = explode(conn, item_id, multiplier)
+    return sum(float(cost_by_item.get(int(cid)) or 0.0) * float(qty or 0) for cid, qty in exploded.items())
 
 
 def _explode(
