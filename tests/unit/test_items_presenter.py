@@ -34,3 +34,16 @@ def test_parse_item_cell_round_trips_money_and_numbers():
     assert ip.parse_item_cell(NUMBER, "1,200", SYP) == 1200.0
     assert ip.parse_item_cell(NUMBER, "", SYP) == 0.0
     assert ip.parse_item_cell(TEXT, "  abc ", SYP) == "abc"
+
+def test_component_unit_options_and_factor_use_id_key():
+    from nano_offline.presenters import items_presenter as ip
+
+    rows = [
+        {"id": 7, "name": "قطعة", "conversion_factor": 1, "is_base": True},
+        {"id": 9, "name": "كرتونة", "conversion_factor": 12, "is_base": False},
+    ]
+    unit_map = {"7": "قطعة", "9": "كرتونة"}
+    assert ip.component_unit_options(rows, unit_map) == [("7", "قطعة"), ("9", "كرتونة")]
+    assert ip.component_unit_factor(rows, 7) == 1.0
+    assert ip.component_unit_factor(rows, 9) == 12.0
+    assert ip.component_unit_factor(rows, None) == 1.0

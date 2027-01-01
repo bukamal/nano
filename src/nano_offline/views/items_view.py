@@ -2876,10 +2876,7 @@ class ItemsCenter:
                         return list(unit_options)
                     if not rows:
                         return list(unit_options)
-                    return [
-                        (str(u["unit_id"]), unit_map.get(str(u["unit_id"]), str(u["unit_id"])))
-                        for u in rows
-                    ]
+                    return items_presenter.component_unit_options(rows, unit_map)
 
                 def _component_factor(component_id, unit_id) -> float:
                     """Conversion factor of ``unit_id`` for the material (1 for its
@@ -2887,12 +2884,11 @@ class ItemsCenter:
                     if unit_id in (None, "") or component_id in (None, ""):
                         return 1.0
                     try:
-                        for u in ctx.items.units(int(component_id)):
-                            if str(u.get("unit_id")) == str(unit_id):
-                                return float(u.get("conversion_factor") or 1) or 1.0
+                        return items_presenter.component_unit_factor(
+                            ctx.items.units(int(component_id)), unit_id
+                        )
                     except Exception:
-                        pass
-                    return 1.0
+                        return 1.0
 
                 recipe_picker_options_cache: dict = {"options": None}
 

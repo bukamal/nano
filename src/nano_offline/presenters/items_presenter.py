@@ -58,4 +58,31 @@ def _num(value) -> float:
         return 0.0
 
 
-__all__ = ["bulk_stats", "edit_item_cell_text", "parse_item_cell"]
+__all__ = ["bulk_stats", "edit_item_cell_text", "parse_item_cell",
+           "component_unit_options", "component_unit_factor"]
+
+def component_unit_options(units_rows, unit_map) -> list[tuple[str, str]]:
+    """Picker options (id, name) for a recipe component's units.
+
+    ``items.units()`` rows are keyed by ``id`` (not ``unit_id``); ``unit_map``
+    maps the unit id to its display name.
+    """
+    out: list[tuple[str, str]] = []
+    for u in units_rows or []:
+        uid = u.get("id") if u.get("id") is not None else u.get("unit_id")
+        if uid in (None, ""):
+            continue
+        out.append((str(uid), unit_map.get(str(uid), str(uid))))
+    return out
+
+
+def component_unit_factor(units_rows, unit_id) -> float:
+    """Conversion factor of ``unit_id`` among an item's unit rows (1 when the
+    base unit or unknown)."""
+    if unit_id in (None, ""):
+        return 1.0
+    for u in units_rows or []:
+        uid = u.get("id") if u.get("id") is not None else u.get("unit_id")
+        if uid is not None and str(uid) == str(unit_id):
+            return _num(u.get("conversion_factor")) or 1.0
+    return 1.0
