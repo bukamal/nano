@@ -3015,9 +3015,10 @@ class InvoiceCenter:
                 override = unit_row.get(key)
                 if override not in (None, ""):
                     return currency.display_price(float(override), settings, rate=rate)
-            base = currency.to_display(float(item_row.get(key) or 0), rate)
             factor = float((unit_row or {}).get("conversion_factor") or 1)
-            return round(base * factor, currency.decimals_for(settings, "price"))
+            return invoice_editor_presenter.unit_price_display(
+                float(item_row.get(key) or 0), factor, settings, rate=rate
+            )
 
         configured_rate = currency.get_exchange_rate(settings)
         usd_symbol = str(settings.get(currency.USD_DISPLAY_SYMBOL_KEY) or currency.DEFAULT_USD_DISPLAY_SYMBOL)
@@ -5179,7 +5180,7 @@ class InvoiceCenter:
                 base = 0.0
             factor = float(state.get("factor") or 1)
             if base > 0:
-                state["price"].value = currency.format_plain(base * factor)
+                state["price"].value = currency.format_plain(round(base * factor, currency.decimals_for(self.ctx.settings, "price")))
                 state["derived_from"] = None
                 return
             derived, dname = _derived_base_price(state)
@@ -5187,7 +5188,7 @@ class InvoiceCenter:
                 state["price"].value = currency.format_plain(currency.to_display(derived * factor, currency.get_effective_rate(self.ctx.settings)))
                 state["derived_from"] = dname
             else:
-                state["price"].value = currency.format_plain(base * factor)
+                state["price"].value = currency.format_plain(round(base * factor, currency.decimals_for(self.ctx.settings, "price")))
                 state["derived_from"] = None
 
         def update_line_units(state: dict, selected_unit_id: int | None = None) -> None:
@@ -5220,7 +5221,7 @@ class InvoiceCenter:
                 item_row = item_map[int(state["item"].value)]
                 state["description"].value = item_row["name"]
                 base_price_usd = float(item_row["selling_price"] if type_dd.value == "sale" else item_row["purchase_price"])
-                state["base_price"] = currency.to_display(base_price_usd, currency.get_effective_rate(self.ctx.settings))
+                state["base_price"] = currency.display_price(base_price_usd, self.ctx.settings, rate=currency.get_effective_rate(self.ctx.settings))
                 update_line_units(state)
                 _fill_line_price(state)
             recalc()
@@ -5572,7 +5573,7 @@ class InvoiceCenter:
                 if state["item"].value:
                     item_row = item_map[int(state["item"].value)]
                     base_price_usd = float(item_row["selling_price"] if type_dd.value == "sale" else item_row["purchase_price"])
-                    state["base_price"] = currency.to_display(base_price_usd, currency.get_effective_rate(self.ctx.settings))
+                    state["base_price"] = currency.display_price(base_price_usd, self.ctx.settings, rate=currency.get_effective_rate(self.ctx.settings))
                     _fill_line_price(state)
                 refresh_stock_badge(state)
                 refresh_price_badge(state)

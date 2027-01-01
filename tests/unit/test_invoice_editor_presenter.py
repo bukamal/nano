@@ -83,3 +83,13 @@ def test_build_line_inputs_rejects_bad_rows():
         )
     with pytest.raises(ValueError, match="مادة"):
         iep.build_line_inputs([], units_of=units_of, money_settings=SYP)
+
+def test_unit_price_display_rounds_base_before_factor():
+    """Sub-unit price = snapped base display price x factor (no amplified
+    storage rounding): 33 SYP at 13500 stored as 0.0024444 USD, x12 = 396."""
+    from nano_offline.core import money
+
+    usd = money.quantized(currency.parse_display_input("33", SYP))
+    assert iep.unit_price_display(usd, 12, SYP) == 396.0
+    usd_settings = {currency.DISPLAY_CURRENCY_KEY: "USD", currency.EXCHANGE_RATE_KEY: "13500"}
+    assert iep.unit_price_display(5.0, 12, usd_settings) == 60.0

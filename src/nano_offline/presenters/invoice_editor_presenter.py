@@ -121,4 +121,11 @@ def build_line_inputs(
     return inputs
 
 
-__all__ = ["default_invoice_unit", "serialize_lines", "rows_total_display", "rows_profit_display", "build_line_inputs"]
+__all__ = ["default_invoice_unit", "serialize_lines", "rows_total_display", "rows_profit_display", "unit_price_display", "build_line_inputs"]
+
+def unit_price_display(base_usd: float, factor: float, settings, *, rate: float | None = None) -> float:
+    """Display price for a sub-unit: the base price is snapped/rounded to the
+    display price precision FIRST, then multiplied by the unit factor, so a
+    small USD storage rounding error is not amplified by the factor."""
+    base = currency.display_price(float(base_usd or 0), settings, rate=rate)
+    return round(base * float(factor or 1), currency.decimals_for(settings, "price"))
