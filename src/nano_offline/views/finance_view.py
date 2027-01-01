@@ -486,8 +486,7 @@ class FinanceCenter:
 
             def update_preview(_=None):
                 try:
-                    counted = currency.parse_display_input(counted_field.value, self.ctx.settings)
-                    variance = counted - float(commitments["book_cash"])
+                    currency.parse_display_input(counted_field.value, self.ctx.settings)
                     preview.value = ""
                 except Exception:
                     preview.value = "أدخل مبلغًا صحيحًا"
@@ -1923,15 +1922,45 @@ class FinanceCenter:
                   next((str(b["id"]) for b in _exp_boxes if b.get("is_default")), (str(_exp_boxes[0]["id"]) if _exp_boxes else None)),
             filled=True, bgcolor=Colors.BACKGROUND_ALT, border_radius=Radius.MD, border_color=Colors.BORDER,
         )
-        page_w = int(self.page.width or 1280)
-        sheet_w = max(320, min(1080, page_w - 32))
-        sheet = ft.BottomSheet(
-            content=ft.Container(),
-            is_scroll_controlled=True,
-            enable_drag=True,
-            maintain_bottom_view_insets_padding=True,
-            size_constraints=ft.BoxConstraints(min_width=sheet_w, max_width=sheet_w),
+        sheet = new_form_sheet()
+
+        try:
+            _cats = self.ctx.expenses.list_categories()
+        except Exception:
+            _cats = []
+        category_dd = ft.Dropdown(
+            label="التصنيف",
+            options=[ft.dropdown.Option("", "— بلا تصنيف —")] + [
+                ft.dropdown.Option(str(c["id"]), str(c["name"])) for c in _cats
+            ],
+            value=str(existing["category_id"]) if existing and existing.get("category_id") else "",
+            filled=True, bgcolor=Colors.BACKGROUND_ALT, border_radius=Radius.MD, border_color=Colors.BORDER,
         )
+        new_category = SelectAllTextField(label="أو أضف تصنيفًا جديدًا")
+        add_category_btn = ft.OutlinedButton("إضافة", icon=ft.Icons.ADD)
+
+        def _add_category(_=None):
+            nm = (new_category.value or "").strip()
+            if not nm:
+                self.notify("أدخل اسم التصنيف")
+                return
+            try:
+                cid = self.ctx.expenses.create_category(nm)
+            except Exception as exc:
+                self.notify(str(exc), kind="error")
+                return
+            try:
+                updated = self.ctx.expenses.list_categories()
+            except Exception:
+                updated = []
+            category_dd.options = [ft.dropdown.Option("", "— بلا تصنيف —")] + [
+                ft.dropdown.Option(str(c["id"]), str(c["name"])) for c in updated
+            ]
+            category_dd.value = str(cid)
+            new_category.value = ""
+            self.page.update()
+
+        add_category_btn.on_click = _add_category
 
         def close(_=None):
             self.page.close(sheet)
@@ -1942,7 +1971,7 @@ class FinanceCenter:
                     "amount": currency.parse_display_input(amount.value, self.ctx.settings),
                     "description": description_value,
                     "expense_date": edate.value,
-                    "category_id": int(existing["category_id"]) if existing and existing.get("category_id") else None,
+                    "category_id": int(category_dd.value) if category_dd.value else None,
                     "reference": reference_value,
                     "notes": notes.value,
                     "receipt_image": receipt_photo["bytes"],
@@ -1969,6 +1998,11 @@ class FinanceCenter:
                         ft.Container(amount, col={"xs": 12, "md": 6}),
                         ft.Container(edate, col={"xs": 12, "md": 6}),
                         ft.Container(cashbox_dd, col={"xs": 12, "md": 6}),
+                        ft.Container(category_dd, col={"xs": 12, "md": 6}),
+                        ft.Container(
+                            ft.Row([new_category, add_category_btn], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                            col={"xs": 12, "md": 6},
+                        ),
                         ft.Container(notes, col={"xs": 12, "md": 6}),
                         ft.Container(
                             ft.Column(
@@ -1994,6 +2028,12 @@ class FinanceCenter:
             ],
             on_close=close, on_save=save,
         )
+        try:
+            sheet.content.height = sheets.sheet_height(
+                self.page, 0.62, min_height=460, max_height=760
+            )
+        except Exception:
+            pass
         self.page.open(sheet)
 
     def show_receipt_photo(self, expense_id: int) -> None:

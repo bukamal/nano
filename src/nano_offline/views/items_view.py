@@ -981,7 +981,7 @@ class ItemsCenter:
             total = sum(n for _, n in usable)
             is_roll = layout == "roll"
             roll_width_mm = roll_width_mm or barcode_settings.label_roll_width_mm(ctx.settings)
-            dialog = ft.AlertDialog(modal=True, actions_alignment=ft.MainAxisAlignment.CENTER)
+            sheet, sheet_w = sheets.new_desktop_sheet(self.page)
             price_qr_toggle = ft.Checkbox(
                 label="إضافة رمز QR للسعر (يمسحه الزبون بكاميرا هاتفه)",
                 value=barcode_settings.label_price_qr_default(ctx.settings),
@@ -1017,7 +1017,7 @@ class ItemsCenter:
             )
 
             def close(_=None):
-                page.close(dialog)
+                page.close(sheet)
 
             def build_html() -> str:
                 labels = []
@@ -1101,27 +1101,39 @@ class ItemsCenter:
                 viewport_height=min(220, 40 + 34 * len(label_rows)),
                 empty_text="لا توجد مواد",
             )
-            dialog.title = ft.Text("طباعة ملصقات الباركود")
-            dialog.content = ft.Column(
-                [
-                    ft.Text(f"سيتم إنشاء {total} ملصق باركود لِـ {len(usable)} مادة على {surface_label}."),
-                    labels_grid,
-                    printer_note,
-                    *([columns_field] if not is_roll else []),
-                    show_price_toggle,
-                    show_company_toggle,
-                    price_qr_toggle,
-                    ft.Text("تغيير هذه الخيارات يؤثر على هذه الطباعة فقط؛ الافتراضيات محفوظة في الإدارة.", size=10, color=Colors.TEXT_SECONDARY),
-                ],
-                spacing=8, tight=True,
+            sheet.content = sheets.sheet_frame(
+                ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                ft.Text("طباعة ملصقات الباركود", size=18, weight=ft.FontWeight.BOLD, expand=True),
+                                header_close_button(close),
+                            ],
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        ft.Text(f"سيتم إنشاء {total} ملصق باركود لِـ {len(usable)} مادة على {surface_label}."),
+                        labels_grid,
+                        printer_note,
+                        *([columns_field] if not is_roll else []),
+                        show_price_toggle,
+                        show_company_toggle,
+                        price_qr_toggle,
+                        ft.Text("تغيير هذه الخيارات يؤثر على هذه الطباعة فقط؛ الافتراضيات محفوظة في الإدارة.", size=10, color=Colors.TEXT_SECONDARY),
+                        ft.Row(
+                            [
+                                secondary_button("إلغاء", icon=ft.Icons.CLOSE, on_click=close),
+                                ft.OutlinedButton("معاينة", icon=ft.Icons.VISIBILITY_OUTLINED, on_click=do_preview),
+                                ft.OutlinedButton("تصدير PDF", icon=ft.Icons.DESCRIPTION_OUTLINED, on_click=do_pdf),
+                                ft.FilledButton("طباعة", icon=ft.Icons.PRINT_OUTLINED, on_click=do_print),
+                            ],
+                            spacing=8, wrap=True,
+                        ),
+                    ],
+                    spacing=10, tight=True, scroll=ft.ScrollMode.AUTO,
+                ),
+                width=sheet_w,
             )
-            dialog.actions = [
-                ft.TextButton("إلغاء", on_click=close),
-                ft.TextButton("معاينة", icon=ft.Icons.VISIBILITY_OUTLINED, on_click=do_preview),
-                ft.OutlinedButton("تصدير PDF", icon=ft.Icons.DESCRIPTION_OUTLINED, on_click=do_pdf),
-                ft.FilledButton("طباعة", icon=ft.Icons.PRINT_OUTLINED, on_click=do_print),
-            ]
-            page.open(dialog)
+            page.open(sheet)
 
         def open_barcode_with_profile(entries: list[tuple[dict, int]]) -> None:
             async def open_labels(layout: str, width: int) -> None:

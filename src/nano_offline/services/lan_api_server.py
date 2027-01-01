@@ -137,6 +137,7 @@ WRITE_METHODS: dict[str, str] = {
     "payments.delete_voucher": "finance",
     "payments.register_invoice_payment": "finance",
     "expenses.create_expense": "finance",
+    "expenses.create_category": "finance",
     "expenses.update_expense": "finance",
     "expenses.delete_expense": "finance",
     "cash_day_close.close_day": "finance",
