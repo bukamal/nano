@@ -224,3 +224,18 @@ def test_composite_unit_cost_and_editor_profit(tmp_path):
     }
     profit = iep.rows_profit_display([{"item": comp, "qty": 1, "price": 100}], effective, 1.0, "sale")
     assert profit == pytest.approx(93.0)
+
+
+def test_invoice_detail_shows_composite_components_snapshot(tmp_path):
+    """The invoice detail reads the frozen recipe components per composite line."""
+    ctx = _ctx(tmp_path)
+    flour = _stock_item(ctx, "طحين", 100, 2)
+    sugar = _stock_item(ctx, "سكر", 100, 3)
+    comp = _composite(ctx, "كيك", 10, [(flour, 2), (sugar, 1)])
+    inv = _sell(ctx, comp, 2, 10)
+    invoice = ctx.invoices.get_invoice(inv)
+    line_id = int(invoice["lines"][0]["id"])
+    comps = ctx.invoices.invoice_line_components(inv).get(line_id) or []
+    got = {int(c["component_item_id"]): float(c["base_qty"]) for c in comps}
+    assert got == {flour: 4.0, sugar: 2.0}
+    assert {int(c["component_item_id"]): c["component_name"] for c in comps}[flour] == "طحين"

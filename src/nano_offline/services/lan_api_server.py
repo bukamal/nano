@@ -46,6 +46,7 @@ READ_METHODS = frozenset({
     "cashboxes.box_types",
     # invoices
     "invoices.list_invoices", "invoices.get_invoice", "invoices.check_purchase_price",
+    "invoices.invoice_line_components",
     "items.composite_unit_costs",
     "invoices.count_invoices", "invoices.invoice_totals",
     "invoices.open_sale_orders", "invoices.open_invoices_for_party",

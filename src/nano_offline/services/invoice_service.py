@@ -977,6 +977,24 @@ class InvoiceService:
                     [(line_id, int(cid), float(base_qty)) for cid, base_qty in components.items()],
                 )
 
+    def invoice_line_components(self, invoice_id: int) -> dict[int, list[dict]]:
+        """Per-line frozen recipe snapshot for a composite sale invoice
+        (``invoice_line_components``), keyed by invoice_line id."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """SELECT ilc.invoice_line_id, ilc.component_item_id, ilc.base_qty,
+                          it.name AS component_name
+                   FROM invoice_line_components ilc
+                   JOIN invoice_lines il ON il.id=ilc.invoice_line_id
+                   LEFT JOIN items it ON it.id=ilc.component_item_id
+                   WHERE il.invoice_id=? ORDER BY ilc.id""",
+                (int(invoice_id),),
+            ).fetchall()
+        out: dict[int, list[dict]] = {}
+        for r in rows:
+            out.setdefault(int(r["invoice_line_id"]), []).append(dict(r))
+        return out
+
     def rebuild_derived_state(self, progress=None, cancel=None) -> None:
         """Reconcile migrated databases and all derived balances/ledger rows."""
         with self.db.transaction() as conn:

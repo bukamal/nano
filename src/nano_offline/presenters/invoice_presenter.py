@@ -63,4 +63,20 @@ def matched_display(
     return currency.format_display_value(total, settings)
 
 
-__all__ = ["invoice_row_money", "invoice_kpi_money", "matched_display"]
+__all__ = ["invoice_row_money", "invoice_kpi_money", "matched_display", "components_summary"]
+
+def components_summary(components, qty_text=None) -> str:
+    """Recipe snapshot of a composite line: 'طحين × 2، سكر × 1'."""
+    parts: list[str] = []
+    for c in components or []:
+        name = c.get("component_name") or c.get("name") or "—"
+        qty = c.get("base_qty") if c.get("base_qty") is not None else c.get("quantity")
+        if qty_text is not None:
+            q = qty_text(qty)
+        else:
+            try:
+                q = f"{float(qty or 0):g}"
+            except (TypeError, ValueError):
+                q = "0"
+        parts.append(f"{name} × {q}")
+    return "، ".join(parts)

@@ -1,4 +1,4 @@
-APP_VERSION = "0.17.147"
-BUILD_NUMBER = 193  # FIX_0.17.147: recipe unit picker/factor key
+APP_VERSION = "0.17.148"
+BUILD_NUMBER = 194  # FEAT_0.17.148: show composite recipe components in details
 
 __all__ = ["APP_VERSION", "BUILD_NUMBER"]

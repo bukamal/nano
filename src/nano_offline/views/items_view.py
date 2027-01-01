@@ -4072,6 +4072,42 @@ class ItemsCenter:
             sections: list[ft.Control] = [
                 detail_section("معلومات المادة", detail_kv(info_rows)),
             ]
+            if int(data.get("is_composite") or 0):
+                try:
+                    recipe_rows = ctx.items.components(int(data["id"]))
+                except Exception:
+                    recipe_rows = []
+                comp_rows = []
+                for c in recipe_rows:
+                    cid = c.get("component_item_id")
+                    try:
+                        comp_item = ctx.items.get(int(cid)) if cid else None
+                    except Exception:
+                        comp_item = None
+                    avg = float((comp_item or {}).get("average_cost") or 0)
+                    qty = float(c.get("quantity") or 0)
+                    factor = float(c.get("conversion_factor") or 1)
+                    comp_rows.append({
+                        "name": c.get("component_name") or "—",
+                        "qty": qty_fmt(qty),
+                        "unit": c.get("unit_abbreviation") or c.get("unit_name") or "—",
+                        "cost": money(qty * factor * avg) if avg else "—",
+                    })
+                sections.append(
+                    detail_section(
+                        "مواد الوصفة",
+                        detail_table(
+                            [
+                                GridColumn("name", "المكوّن", width=180),
+                                GridColumn("qty", "الكمية لكل وحدة", width=120, align="end"),
+                                GridColumn("unit", "الوحدة", width=90, align="center"),
+                                GridColumn("cost", "تكلفة المكوّن", width=120, align="end", kind="money"),
+                            ],
+                            comp_rows or [{"name": "لا توجد مكوّنات محفوظة", "qty": "", "unit": "", "cost": ""}],
+                            height=180,
+                        ),
+                    )
+                )
             if item_units:
                 unit_rows = [
                     {

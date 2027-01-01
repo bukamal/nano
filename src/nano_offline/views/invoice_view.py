@@ -684,6 +684,10 @@ class InvoiceCenter:
 
         line_table_rows: list[dict] = []
         units_cache: dict[int, list] = {}
+        try:
+            components_by_line = self.ctx.invoices.invoice_line_components(invoice_id)
+        except Exception:
+            components_by_line = {}
         for line in invoice.get("lines") or []:
             qty = float(line.get("quantity") or 0)
             unit_price = float(line.get("unit_price") or 0)
@@ -735,8 +739,13 @@ class InvoiceCenter:
                         parts.append(f"{mark} {self._qty(base_qty / uf)} {u.get('name') or ''}".strip())
                     if parts:
                         equiv_text = "، ".join(parts)
+            comp_text = invoice_presenter.components_summary(
+                components_by_line.get(int(line.get("id") or 0)), self._qty
+            )
             line_table_rows.append({
-                "name": name + (f"  ·  {equiv_text}" if equiv_text else ""),
+                "name": name
+                + (f"  ·  يتكوّن من: {comp_text}" if comp_text else "")
+                + (f"  ·  {equiv_text}" if equiv_text else ""),
                 "qty": f"{self._qty(qty)} {unit}".strip(),
                 "price": currency.format_amount(unit_price, detail_settings),
                 "total": currency.format_amount(line_total, detail_settings),

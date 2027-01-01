@@ -39,3 +39,14 @@ def test_matched_display_is_historical_and_masks():
     assert _digits(ip.matched_display(rows, total, SYP_NOW)).startswith("30000")
     assert _digits(ip.matched_display(rows, total, USD_NOW)).startswith("20")
     assert ip.matched_display(rows, total, SYP_NOW, masked=True) == MASK_TEXT
+
+
+def test_components_summary_formats_recipe_snapshot():
+    from nano_offline.presenters import invoice_presenter as ip
+
+    comps = [
+        {"component_name": "طحين", "base_qty": 2},
+        {"component_name": "سكر", "base_qty": 1.5},
+    ]
+    assert ip.components_summary(comps) == "طحين × 2، سكر × 1.5"
+    assert ip.components_summary([]) == ""
